@@ -48,7 +48,7 @@ mod tests {
         katakana_to_hiragana, to_fullwidth_ascii, to_halfwidth_ascii, to_halfwidth_katakana,
     };
     use crate::lexicon::Lexicon;
-    use crate::romaji::{romaji_to_hiragana, romaji_to_hiragana_stream};
+    use crate::romaji::{romaji_to_hiragana, romaji_to_hiragana_stream, spells_n_as_nn};
     use crate::session::{InputSession, KeyCommand, SessionState};
     use std::ffi::CStr;
     use std::ptr;
@@ -550,6 +550,375 @@ mod tests {
             .position(|c| c.surface == "今日は")
             .expect("今日は offered");
         assert!(kyou < first_form);
+    }
+
+    #[test]
+    fn test_restored_dictionary_words_are_offered() {
+        let conv = Converter::isolated();
+        let wara = conv.convert_romaji("wara");
+        assert_eq!(wara.segments[0].candidates[0].surface, "笑");
+
+        for (romaji, surface) in [
+            ("gyouza", "餃子"),
+            ("kata", "肩"),
+            ("shita", "舌"),
+            ("zeitaku", "贅沢"),
+            ("kyuukyo", "急遽"),
+            ("tsubuyaku", "呟く"),
+            ("kayui", "痒い"),
+            ("mikan", "蜜柑"),
+            ("inai", "以内"),
+            ("moushiwakenai", "申し訳ない"),
+        ] {
+            let res = conv.convert_romaji(romaji);
+            assert!(
+                res.segments.len() == 1
+                    && res.segments[0]
+                        .candidates
+                        .iter()
+                        .any(|c| c.surface == surface),
+                "{} should offer {}",
+                romaji,
+                surface
+            );
+        }
+    }
+
+    #[test]
+    fn test_noun_followed_by_aru_or_gozaimasen() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("mondaiarimasen", "問題ありません"),
+            ("shikataarimasen", "仕方ありません"),
+            ("moushiwakearimasen", "申し訳ありません"),
+            ("moushiwakegozaimasen", "申し訳ございません"),
+            ("mondaiaru", "問題ある"),
+            ("wanchannaru", "ワンチャンある"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_adjective_sou_and_sugiru_forms() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("tanoshisou", "楽しそう"),
+            ("oishisou", "美味しそう"),
+            ("muzukashisou", "難しそう"),
+            ("yosasou", "良さそう"),
+            ("tanoshisouna", "楽しそうな"),
+            ("genkisouna", "元気そうな"),
+            ("tanoshisugiru", "楽しすぎる"),
+            ("emosugitenaita", "エモすぎて泣いた"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+        // A derived form never pushes out the word that owns the reading.
+        assert_eq!(conv.convert_romaji("kawaisou").surface(), "可哀想");
+    }
+
+    #[test]
+    fn test_passive_and_causative_forms() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("torareta", "取られた"),
+            ("iwareta", "言われた"),
+            ("shikarareta", "叱られた"),
+            ("uragirareta", "裏切られた"),
+            ("shinjirarenai", "信じられない"),
+            ("torareteshimatta", "取られてしまった"),
+            ("kidokusuru-sareta", "既読スルーされた"),
+            ("benkyousaserareta", "勉強させられた"),
+            ("tabesaseta", "食べさせた"),
+            ("matasetesumimasen", "待たせてすみません"),
+            ("saseteitadakimasu", "させていただきます"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+        // Whole verbs ending in れ/せ stay whole: not 突か+れて, 沸か+れそう, 会わ+せる.
+        for (romaji, expected) in [
+            ("tsukareta", "疲れた"),
+            ("tsukarete", "疲れて"),
+            ("wakaresou", "分かれそう"),
+            ("awaseru", "合わせる"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_verb_and_na_adjective_sou_forms() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("ochisouninatta", "落ちそうになった"),
+            ("furisounasora", "降りそうな空"),
+            ("dekisouninai", "できそうにない"),
+            ("shizukasouni", "静かそうに"),
+            ("genkisouni", "元気そうに"),
+            // Nouns read そう stay nouns.
+            ("kaisou", "階層"),
+            ("hassouni", "発送に"),
+            ("shouhinnohassouni", "商品の発送に"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_nn_typist_keeps_n_before_vowel() {
+        assert!(spells_n_as_nn("itibannannteisiteiru"));
+        assert!(spells_n_as_nn("kenn"));
+        assert!(!spells_n_as_nn("minna"));
+        assert!(!spells_n_as_nn("shinnyuu"));
+
+        let conv = Converter::isolated();
+        // "annte" shows nn means ん, so "bannann" is ばんあん, not ばんなん (一番何呈).
+        assert_eq!(
+            conv.convert_romaji("itibannannteisiteiru").surface(),
+            "一番安定している"
+        );
+        // Typists who write ん as a single n still get ん+vowel repaired.
+        assert_eq!(conv.convert_romaji("minna").surface(), "みんな");
+        assert_eq!(conv.convert_romaji("annai").surface(), "案内");
+    }
+
+    #[test]
+    fn test_na_adjective_forms_and_amount_suffix() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("kakujitsuniugoku", "確実に動く"),
+            ("shinchounihakobu", "慎重に運ぶ"),
+            ("osharenamisedesu", "おしゃれな店です"),
+            ("3mannenntikakutotakaikedo", "3万円近くと高いけど"),
+            ("ichijikanchikakukakatta", "一時間近くかかった"),
+            // A rare reading gets no forms: 下手 read したて doesn't split 仕立て直し.
+            ("shitatenaoshi", "仕立て直し"),
+            ("ikinikuku", "行きにくく"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_tech_terms() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("tyuukeiki", "中継器"),
+            ("oyakitokoki", "親機と子機"),
+            ("hikarikaisen", "光回線"),
+            ("joutyouka", "冗長化"),
+            ("shikiichi", "閾値"),
+            ("modorichi", "戻り値"),
+            ("nidankaininshou", "二段階認証"),
+            ("zenkaku", "全角"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+        let relay = conv.convert_romaji("tyuukeiki");
+        assert!(relay.segments[0]
+            .candidates
+            .iter()
+            .any(|c| c.surface == "中継機"));
+    }
+
+    #[test]
+    fn test_words_are_not_split_into_scraps() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            // A unit needs a number before it: not 回+周, 相+枚.
+            ("kaishuu", "回収"),
+            ("aimai", "曖昧"),
+            ("nijuugobyou", "二十五秒"),
+            // 第 and 約 count something: not 第+成功, 約+割.
+            ("daiseikou", "大成功"),
+            ("yakuwari", "役割"),
+            // A collocation for 橋の端 must not fire on 橋 read きょう.
+            ("kyounohanashi", "今日の話"),
+            ("kyouikuyo", "今日行くよ"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_casual_grammar() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("itteru", "言ってる"),
+            ("kikeyo", "聞けよ"),
+            ("tabeyou", "食べよう"),
+            ("benkyoushinakya", "勉強しなきゃ"),
+            ("ittekimasu", "行ってきます"),
+            ("onakasuita", "お腹空いた"),
+            ("gohantabetai", "ご飯食べたい"),
+            ("ashitamadenishiage", "明日までに仕上げ"),
+            ("toukyoukaranotegami", "東京からの手紙"),
+            ("kihontekinakangae", "基本的な考え"),
+            ("jikangaarebaiku", "時間があれば行く"),
+            ("tabetakereba", "食べたければ"),
+            ("mondaiganaikakakuninshite", "問題がないか確認して"),
+            ("sorehakinishinaihougaii", "それは気にしないほうがいい"),
+            ("nankasaikinsamui", "なんか最近寒い"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_foreign_and_stretched_sounds_stay_whole() {
+        let conv = Converter::isolated();
+        // ゔぁ and てぃ only occur in loanwords and names: one katakana word.
+        assert_eq!(
+            conv.convert_romaji("varenthina").surface(),
+            "ヴァレンティナ"
+        );
+        assert_eq!(
+            conv.convert_romaji("varenthi-nasan").surface(),
+            "ヴァレンティーナさん"
+        );
+        // A small vowel that stretches the one before it stays kana.
+        assert_eq!(conv.convert_romaji("sugoxoi").surface(), "すごぉい");
+        assert_eq!(conv.convert_romaji("nexekiite").surface(), "ねぇ聞いて");
+        // Kana before the foreign sound that make a word of their own stay outside.
+        assert_eq!(
+            conv.convert_romaji("syeahausunouxifi").surface(),
+            "シェアハウスのウィフィ"
+        );
+    }
+
+    #[test]
+    fn test_kana_numbers_lose_to_words() {
+        let conv = Converter::isolated();
+        // A word wins over a number with the same reading.
+        for (romaji, expected) in [
+            ("kyuuen", "救援"),
+            ("gokai", "誤解"),
+            ("sanpo", "散歩"),
+            ("sansei", "賛成"),
+            ("nihon", "日本"),
+            ("niwa", "庭"),
+            ("kyuuri", "きゅうり"),
+            ("kagiri", "限り"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+        // Numbers, dates and clock times still come out whole.
+        for (romaji, expected) in [
+            ("sannin", "三人"),
+            ("gofunmatte", "五分待って"),
+            ("kyuusennen", "九千円"),
+            ("gogatsunijuugonichi", "五月二十五日"),
+            ("nisennijuurokunengogatsu", "二千二十六年五月"),
+            ("sangatsuhatsuka", "三月二十日"),
+            ("kaigihasanjikaradesu", "会議は三時からです"),
+            ("nijiniaou", "二時に会おう"),
+            ("nankaikayatteiru", "何回かやっている"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_spelling_choices() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            // The honorific prefix is written in kana.
+            ("goiken", "ご意見"),
+            ("gosiji", "ご指示"),
+            ("karada", "体"),
+            ("buffe", "ブッフェ"),
+            ("irinakaeki", "いりなか駅"),
+            ("hosyutekinamenmoarune", "保守的な面もあるね"),
+            ("atuikara", "暑いから"),
+            ("mataaou", "また会おう"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_particle_context_picks_the_verb() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("reizoukonihaitteru", "冷蔵庫に入ってる"),
+            ("karenihaittenai", "彼には言ってない"),
+            ("ekinituitaraosiete", "駅に着いたら教えて"),
+            ("nemurinituku", "眠りにつく"),
+            ("hisasiburiniaeteuresikatta", "久しぶりに会えて嬉しかった"),
+            ("aeteiwanakatta", "あえて言わなかった"),
+            ("osakenomeru", "お酒飲める"),
+            ("mataaerutoiine", "また会えるといいね"),
+            ("kanjigayomenai", "漢字が読めない"),
+            ("hagaitai", "歯が痛い"),
+            ("igaitai", "胃が痛い"),
+            ("kinisinaidene", "気にしないでね"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_determiner_alone_converts() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("kono", "この"),
+            ("kireina", "綺麗な"),
+            ("ookina", "大きな"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_www_is_laughter_not_sokuon() {
+        assert_eq!(romaji_to_hiragana("www"), "ｗｗｗ");
+        assert_eq!(romaji_to_hiragana("kusaww"), "くさｗｗ");
+        assert_eq!(romaji_to_hiragana("ww."), "ｗｗ。");
+        assert_eq!(romaji_to_hiragana("wwa"), "っわ");
+        // While typing, two w may still be っ before a vowel.
+        let typing = romaji_to_hiragana_stream("ww", false);
+        assert_eq!(
+            (typing.converted.as_str(), typing.pending.as_str()),
+            ("っ", "w")
+        );
+
+        let conv = Converter::isolated();
+        assert_eq!(
+            conv.convert_romaji("tanoshikattawww").surface(),
+            "楽しかったｗｗｗ"
+        );
+        let www = conv.convert_romaji("www");
+        assert_eq!(www.surface(), "ｗｗｗ");
+        assert!(www.segments[0]
+            .candidates
+            .iter()
+            .any(|c| c.surface == "www"));
+    }
+
+    #[test]
+    fn test_internet_words() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("gacha", "ガチャ"),
+            ("oshigatoutoi", "推しが尊い"),
+            ("oshishikakatan", "推ししか勝たん"),
+            ("bazuttatsui-to", "バズったツイート"),
+            ("guguttekudasai", "ググってください"),
+            ("kidokusuru-sareta", "既読スルーされた"),
+            ("chuunibyou", "中二病"),
+            ("kakkowara", "（笑）"),
+            ("zettosedai", "Z世代"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+        // On a reading shared with an ordinary word, the ordinary word stays first.
+        let ikiru = conv.convert_romaji("ikiru");
+        assert_eq!(ikiru.surface(), "生きる");
+        assert!(ikiru.segments[0]
+            .candidates
+            .iter()
+            .any(|c| c.surface == "イキる"));
     }
 
     #[test]

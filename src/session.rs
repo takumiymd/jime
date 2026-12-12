@@ -62,6 +62,9 @@ pub struct InputSession {
     state: SessionState,
     raw_romaji: String,
     conversion: Option<ConversionResult>,
+    /// Segments of `conversion` the user resized or forced to a kana or romaji form.
+    /// The history learns from these and from picks other than the first candidate.
+    shaped: Vec<usize>,
 }
 
 impl Default for InputSession {
@@ -77,6 +80,7 @@ impl InputSession {
             state: SessionState::Idle,
             raw_romaji: String::new(),
             conversion: None,
+            shaped: Vec::new(),
         }
     }
 
@@ -96,6 +100,7 @@ impl InputSession {
         self.state = SessionState::Idle;
         self.raw_romaji.clear();
         self.conversion = None;
+        self.shaped.clear();
     }
 
     pub fn current_hiragana(&self, flush_n: bool) -> String {
@@ -151,6 +156,7 @@ impl InputSession {
                     .converter
                     .convert_hiragana(&hira, Some(&self.raw_romaji));
                 self.conversion = Some(conv);
+                self.shaped.clear();
                 self.state = SessionState::Converting;
                 self.snapshot(true)
             }
@@ -297,6 +303,7 @@ impl InputSession {
             active_segment: 0,
             sentence_candidates: vec![target],
         });
+        self.shaped = vec![0];
         self.state = SessionState::Converting;
         self.snapshot(true)
     }
@@ -325,6 +332,7 @@ impl InputSession {
             SessionState::Idle => self.snapshot(false),
             SessionState::Converting => {
                 self.conversion = None;
+                self.shaped.clear();
                 self.state = SessionState::Composing;
                 self.snapshot(true)
             }
@@ -367,6 +375,7 @@ impl InputSession {
             SessionState::Idle => self.snapshot(false),
             SessionState::Converting => {
                 self.conversion = None;
+                self.shaped.clear();
                 self.state = SessionState::Composing;
                 self.snapshot(true)
             }
@@ -401,8 +410,14 @@ impl InputSession {
         }
         if let Some(mut conv) = self.conversion.take() {
             let active = conv.active_segment;
+            let before = conv.segments.get(active).map(|s| s.reading.len());
             self.converter
                 .resize_segment(&mut conv, active, delta_chars);
+            // The segments after it were converted afresh.
+            if conv.segments.get(active).map(|s| s.reading.len()) != before {
+                self.shaped.retain(|&i| i < active);
+                self.shaped.push(active);
+            }
             self.conversion = Some(conv);
         }
         self.snapshot(true)
@@ -411,15 +426,23 @@ impl InputSession {
     fn commit_active_conversion(&mut self) -> String {
         let mut out = String::new();
         if let Some(conv) = self.conversion.take() {
+            // Learn only what the user chose: counting accepted suggestions would make
+            // everyday words ever cheaper until they split other words.
+            let mut learned = false;
             {
                 let mut hist = self.converter.history_mut();
-                for seg in &conv.segments {
+                for (i, seg) in conv.segments.iter().enumerate() {
                     let surf = seg.current_surface();
-                    hist.record_segment(&seg.reading, surf);
+                    if seg.selected != 0 || self.shaped.contains(&i) {
+                        hist.record_segment(&seg.reading, surf);
+                        learned = true;
+                    }
                     out.push_str(surf);
                 }
             }
-            self.converter.save_history();
+            if learned {
+                self.converter.save_history();
+            }
         } else {
             out = self.current_hiragana(true);
         }

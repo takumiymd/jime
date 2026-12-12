@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Pos {
     Bos,
     Eos,
@@ -38,6 +38,50 @@ pub enum Pos {
 }
 
 impl Pos {
+    pub const ALL: [Pos; 31] = [
+        Pos::Bos,
+        Pos::Eos,
+        Pos::Noun,
+        Pos::NounSahen,
+        Pos::NounNa,
+        Pos::ProperNoun,
+        Pos::Pronoun,
+        Pos::TemporalNoun,
+        Pos::FormalNoun,
+        Pos::Counter,
+        Pos::Prefix,
+        Pos::Suffix,
+        Pos::VerbRenyokei,
+        Pos::VerbTeForm,
+        Pos::VerbRentai,
+        Pos::VerbMizen,
+        Pos::VerbKatei,
+        Pos::Adjective,
+        Pos::AdjectiveKu,
+        Pos::Adverb,
+        Pos::Determiner,
+        Pos::Conjunction,
+        Pos::ParticleCase,
+        Pos::ParticleBind,
+        Pos::ParticleConj,
+        Pos::ParticleFinal,
+        Pos::AuxiliaryMasu,
+        Pos::AuxiliaryTe,
+        Pos::AuxiliaryCopula,
+        Pos::AuxiliaryVoice,
+        Pos::Punctuation,
+    ];
+
+    /// The variant's name as written by `{:?}` ("VerbKatei"), back to the variant.
+    pub fn from_name(name: &str) -> Option<Pos> {
+        static NAMES: std::sync::OnceLock<Vec<(String, Pos)>> = std::sync::OnceLock::new();
+        NAMES
+            .get_or_init(|| Pos::ALL.iter().map(|p| (format!("{:?}", p), *p)).collect())
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, p)| *p)
+    }
+
     pub fn starts_new_bunsetsu(self, prev: Pos) -> bool {
         if prev == Pos::Bos || prev == Pos::Prefix || prev == Pos::Determiner {
             return false;
@@ -168,6 +212,8 @@ pub fn connection_cost(left: Pos, right: Pos) -> i32 {
         // お腹すいた, ご飯食べる, 一時間近くかかった, その店美味しかった.
         (Noun | ProperNoun | Suffix, VerbRentai | VerbTeForm | VerbRenyokei | VerbKatei) => 250,
         (Noun | NounSahen | ProperNoun | Suffix, Adjective | AdjectiveKu | Pronoun) => 250,
+        // An adverb after a noun with は or を dropped: その本もう読んだ, 宿題まだ終わらない.
+        (Noun | NounSahen | ProperNoun | Suffix, Adverb) => 250,
         (
             Noun | NounSahen | ProperNoun | Pronoun | FormalNoun,
             ParticleFinal | Punctuation | Eos,

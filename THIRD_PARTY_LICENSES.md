@@ -126,3 +126,21 @@ Public Domain Dataです。使用・変更・配布に関しては一切の制�
 商品などに組み込むことも自由に行なってください。すでにいくつかの辞書には沖縄辞書が採用されています。
 勝手ながら、沖縄辞書に寄贈された辞書も in the Public Domain' 扱いとさせていただきます。
 ```
+
+---
+
+## Tatoeba sentences (CC BY 2.0 FR)
+
+`data/learned_costs.tsv` holds cost corrections learned from Japanese example
+sentences in the [Tatoeba](https://tatoeba.org) corpus, and
+`eval/tatoeba_dev.tsv` and `eval/tatoeba_test.tsv` contain Tatoeba sentences.
+The corrections are compiled into every build of JIME.
+
+Tatoeba sentences are © their authors, who are named in
+[eval/TATOEBA_CREDITS.md](https://github.com/takumiymd/jime/blob/main/eval/TATOEBA_CREDITS.md),
+and licensed under the
+[Creative Commons Attribution 2.0 France](https://creativecommons.org/licenses/by/2.0/fr/)
+license (CC BY 2.0 FR). Changes: sentences were filtered, split at sentence
+ends, given machine-generated kana readings (MeCab with UniDic), and in
+`data/learned_costs.tsv` reduced to statistics about word choices. See
+`eval/README.md` for how the files are made.

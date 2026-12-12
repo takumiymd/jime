@@ -26,14 +26,16 @@ pub mod ffi;
 pub mod grammar;
 pub mod history;
 pub mod kana;
+pub mod learned;
 pub mod lexicon;
 pub mod rerank;
 pub mod romaji;
 pub mod session;
+pub mod train;
 
 #[cfg(test)]
 mod tests {
-    use crate::benchmark::{run_benchmarks, SINGLE_MORA_ROMAJI};
+    use crate::benchmark::{parse_eval_cases, run_benchmarks, run_eval, SINGLE_MORA_ROMAJI};
     use crate::converter::Converter;
     use crate::ffi::{
         jime_session_candidate_count, jime_session_candidate_label, jime_session_candidate_surface,
@@ -1098,6 +1100,110 @@ mod tests {
     }
 
     #[test]
+    fn test_history_learns_only_what_the_user_chose() {
+        fn type_and_convert(sess: &mut InputSession, romaji: &str) -> String {
+            for ch in romaji.chars() {
+                sess.handle_key(KeyCommand::Char(ch));
+            }
+            let r = sess.handle_key(KeyCommand::Space);
+            r.preedit.iter().map(|p| p.text.as_str()).collect()
+        }
+
+        // Accepting JIME's suggestion teaches nothing: however often 今日は is typed,
+        // 今日 gets no cheaper and 教会 is not split into 今日+会.
+        let mut sess = InputSession::new();
+        for _ in 0..12 {
+            assert_eq!(type_and_convert(&mut sess, "kyouha"), "今日は");
+            sess.handle_key(KeyCommand::Enter);
+        }
+        assert!(sess.converter().history().selections.is_empty());
+        assert_eq!(type_and_convert(&mut sess, "kyoukainiiku"), "教会に行く");
+        sess.handle_key(KeyCommand::Enter);
+
+        // Picking another candidate does: 汽車 for きしゃ, once.
+        let r = {
+            for ch in "kisha".chars() {
+                sess.handle_key(KeyCommand::Char(ch));
+            }
+            sess.handle_key(KeyCommand::Space)
+        };
+        assert_ne!(r.candidates[0].surface, "汽車");
+        let idx = r
+            .candidates
+            .iter()
+            .position(|c| c.surface == "汽車")
+            .expect("汽車 is a candidate for きしゃ");
+        sess.handle_key(KeyCommand::SelectCandidate(idx));
+        assert_eq!(sess.converter().history().selections["きしゃ"]["汽車"], 1);
+        assert_eq!(type_and_convert(&mut sess, "kisha"), "汽車");
+        sess.handle_key(KeyCommand::Enter);
+        // Taking it as the suggestion afterwards is not another pick.
+        assert_eq!(sess.converter().history().selections["きしゃ"]["汽車"], 1);
+
+        // A segment the user resized is their choice too.
+        let mut sess = InputSession::new();
+        type_and_convert(&mut sess, "kyouhaame");
+        sess.handle_key(KeyCommand::ShiftLeft);
+        sess.handle_key(KeyCommand::Enter);
+        assert!(sess.converter().history().selections.contains_key("きょう"));
+
+        // So is a forced katakana form.
+        let mut sess = InputSession::new();
+        for ch in "tesuto".chars() {
+            sess.handle_key(KeyCommand::Char(ch));
+        }
+        sess.handle_key(KeyCommand::F7);
+        sess.handle_key(KeyCommand::Enter);
+        assert_eq!(sess.converter().history().selections["てすと"]["テスト"], 1);
+    }
+
+    #[test]
+    fn test_a_pick_comes_first_for_its_segment_and_context_decides_the_rest() {
+        let mut conv = Converter::new();
+        let convert = |conv: &Converter, kana: &str| conv.convert_hiragana(kana, None).surface();
+        assert_eq!(convert(&conv, "あめ"), "雨");
+        conv.history_mut().record_selection("あめ", "飴");
+        // The same segment again gives what was picked for it.
+        assert_eq!(convert(&conv, "あめ"), "飴");
+        // In another segment the pick only tips the balance, and rain still falls.
+        assert_eq!(convert(&conv, "あめがふっている"), "雨が降っている");
+        // Picked for that segment too, it comes first there as well...
+        conv.history_mut().record_segment("あめが", "飴が");
+        let res = conv.convert_hiragana("あめがふっている", None);
+        assert_eq!(res.surface(), "飴が降っている");
+        assert_eq!(res.sentence_candidates[0], "飴が降っている");
+        assert!(res.sentence_candidates[1..].contains(&"雨が降っている".to_string()));
+        // ...until the other spelling is picked for it; then the words around decide.
+        conv.history_mut().record_segment("あめが", "雨が");
+        assert_eq!(convert(&conv, "あめがふっている"), "雨が降っている");
+
+        // A pick doesn't make its word cheap enough to split longer words.
+        conv.history_mut().record_selection("きょう", "京");
+        assert_eq!(convert(&conv, "きょうかい"), "教会");
+    }
+
+    #[test]
+    fn test_history_file_from_0_1_0_is_kept_but_not_used() {
+        let dir = std::env::temp_dir().join(format!("jime_hist_v1_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history.json");
+        // 0.1.0 counted every committed segment under `selections`.
+        std::fs::write(&file, r#"{"selections":{"きょう":{"今日":10}}}"#).unwrap();
+        let mut hist = UserHistory::load_from_paths(Some(&file), None);
+        assert!(hist.selections.is_empty());
+        assert_eq!(hist.selection_bonus("きょう", "今日"), 0);
+        assert_eq!(hist.selections_v1["きょう"]["今日"], 10);
+
+        hist.record_selection("たくみ", "拓海");
+        hist.save_history_to(Some(&file));
+        let again = UserHistory::load_from_paths(Some(&file), None);
+        assert_eq!(again.selections["たくみ"]["拓海"], 1);
+        assert!(again.selection_bonus("たくみ", "拓海") < 0);
+        assert_eq!(again.selections_v1["きょう"]["今日"], 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_history_store_shared_and_dictionary_reload() {
         use crate::history::HistoryStore;
         use std::sync::Arc;
@@ -1194,6 +1300,113 @@ mod tests {
         assert!(is_single_mora_hiragana("あ"));
         assert!(is_single_mora_hiragana("しゃ"));
         assert!(!is_single_mora_hiragana("あい"));
+    }
+
+    #[test]
+    fn test_anchor_conversions_stay_right() {
+        // eval/anchors.tsv lists conversions that must stay right; `jime train`
+        // keeps them right too when it relearns data/learned_costs.tsv.
+        let cases = parse_eval_cases(include_str!("../eval/anchors.tsv"));
+        assert!(cases.len() > 250);
+        let wrong: Vec<String> = run_eval(&cases)
+            .results
+            .iter()
+            .filter(|r| r.distance > 0)
+            .map(|r| format!("{}: {} (expected {})", r.input, r.actual, r.expected))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn test_learned_costs_round_trip() {
+        use crate::grammar::Pos;
+        use crate::learned::{Feature, LearnedCosts};
+        let mut learned = LearnedCosts::default();
+        learned.add(&Feature::Word("かみ".into(), "紙".into(), Pos::Noun), -20);
+        learned.add(&Feature::Pair("".into(), "紙".into()), 7);
+        learned.add(
+            &Feature::Colloc("髪".into(), "を".into(), "切る".into()),
+            -40,
+        );
+        let again = LearnedCosts::parse(&learned.to_tsv());
+        assert_eq!(again.len(), 3);
+        assert_eq!(again.word("かみ", "紙", Pos::Noun), -20);
+        assert_eq!(again.word("かみ", "紙", Pos::Pronoun), 0);
+        assert_eq!(again.pair("", "紙"), 7);
+        assert_eq!(
+            again.colloc_ids(again.id("髪"), again.id("を"), again.id("切る")),
+            -40
+        );
+        assert_eq!(Pos::from_name("VerbKatei"), Some(Pos::VerbKatei));
+        assert_eq!(Pos::from_name("Nope"), None);
+
+        // Every kind survives being written and read back.
+        let mut all = LearnedCosts::default();
+        let features = [
+            Feature::Word("かみ".into(), "紙".into(), Pos::Noun),
+            Feature::Pair("紙".into(), "を".into()),
+            Feature::Colloc("髪".into(), "を".into(), "切る".into()),
+            Feature::PosNext(Pos::Noun, "を".into()),
+            Feature::PrevPos("を".into(), Pos::VerbRentai),
+            Feature::Band(Pos::Noun, 7),
+            Feature::PosPos(Pos::Noun, Pos::ParticleCase),
+            Feature::Trigger("髪".into(), "切る".into()),
+        ];
+        for (i, f) in features.iter().enumerate() {
+            all.add(f, -10 - i as i32);
+        }
+        let again = LearnedCosts::parse(&all.to_tsv());
+        assert_eq!(again.len(), features.len());
+        for (i, f) in features.iter().enumerate() {
+            assert_eq!(again.weight(f), -10 - i as i32, "{:?}", f);
+        }
+    }
+
+    #[test]
+    fn test_learned_corrections_apply_where_path_features_says() {
+        // `jime train` credits a path with the corrections `path_features` lists, so
+        // the lattice has to charge exactly those: give each correction of a path
+        // its own bonus and the path must get cheaper by their sum.
+        use crate::grammar::Pos;
+        use crate::learned::{path_features, Feature, LearnedCosts};
+        use std::collections::HashMap;
+        let conv = Converter::isolated();
+        let empty = LearnedCosts::default();
+        for hira in [
+            "きょうはあめがふっているのでかさをもっていきます。",
+            "わたしはがっこうでにほんごをべんきょうしました",
+            "れいぞうこにぴくるすのはいったびんがある",
+            "かれはそのじこでひだりあしをけがした、とききました",
+            "あしたのごご３じにえきでまちあわせしよう",
+        ] {
+            let (base_cost, base) = conv
+                .best_paths(hira, None, &empty, None)
+                .into_iter()
+                .next()
+                .expect("a path");
+            let text: String = base.iter().map(|t| t.surface.as_str()).collect();
+            let mut counts: HashMap<Feature, i32> = HashMap::new();
+            for f in path_features(&base) {
+                *counts.entry(f).or_default() += 1;
+            }
+            let mut learned = LearnedCosts::default();
+            let mut expected = 0;
+            for (i, (f, n)) in counts.iter().enumerate() {
+                let bonus = -(1 + (i as i32 % 9));
+                learned.add(f, bonus);
+                expected += n * bonus;
+            }
+            let (cost, path) = conv
+                .best_paths(hira, None, &learned, Some(&text))
+                .into_iter()
+                .next()
+                .expect("the same path");
+            let words = |p: &[crate::rerank::TokenSpan]| -> Vec<(String, Pos)> {
+                p.iter().map(|t| (t.surface.clone(), t.pos)).collect()
+            };
+            assert_eq!(words(&path), words(&base), "{}", hira);
+            assert_eq!(cost - base_cost, expected, "{}", hira);
+        }
     }
 
     #[test]

@@ -210,6 +210,146 @@ pub const SINGLE_MORA_ROMAJI: &[(&str, &str, usize)] = &[
     ("nn", "ん", 1),
 ];
 
+/// One line of an evaluation file: the kana (or romaji) typed, and the expected text.
+pub struct EvalCase {
+    pub input: String,
+    pub expected: String,
+}
+
+/// Parses `input<TAB>expected` lines. Blank lines and lines starting with `#` are skipped.
+pub fn parse_eval_cases(text: &str) -> Vec<EvalCase> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let (input, expected) = l.split_once('\t')?;
+            Some(EvalCase {
+                input: input.trim().to_string(),
+                expected: expected.trim().to_string(),
+            })
+        })
+        .collect()
+}
+
+pub struct EvalResult {
+    pub input: String,
+    pub expected: String,
+    pub actual: String,
+    pub distance: usize,
+}
+
+pub struct EvalSummary {
+    pub results: Vec<EvalResult>,
+    pub exact: usize,
+    pub total_chars: usize,
+    pub total_distance: usize,
+    pub total_us: u128,
+}
+
+impl EvalSummary {
+    pub fn sentence_accuracy(&self) -> f64 {
+        self.exact as f64 / self.results.len().max(1) as f64
+    }
+
+    /// 1 - (character edit distance / expected characters), over the whole set.
+    pub fn char_accuracy(&self) -> f64 {
+        1.0 - self.total_distance as f64 / self.total_chars.max(1) as f64
+    }
+}
+
+/// Converts every case with an isolated converter (no user history, no external
+/// scorer) so results are reproducible.
+pub fn run_eval(cases: &[EvalCase]) -> EvalSummary {
+    let converter = Converter::isolated();
+    let mut results = Vec::with_capacity(cases.len());
+    let (mut exact, mut total_chars, mut total_distance, mut total_us) = (0, 0, 0, 0u128);
+    for case in cases {
+        let start = Instant::now();
+        let res = if case.input.is_ascii() {
+            converter.convert_romaji(&case.input)
+        } else {
+            converter.convert_hiragana(&crate::kana::katakana_to_hiragana(&case.input), None)
+        };
+        total_us += start.elapsed().as_micros();
+        let actual = res.surface();
+        let distance = edit_distance(&actual, &case.expected);
+        if distance == 0 {
+            exact += 1;
+        }
+        total_chars += case.expected.chars().count();
+        total_distance += distance;
+        results.push(EvalResult {
+            input: case.input.clone(),
+            expected: case.expected.clone(),
+            actual,
+            distance,
+        });
+    }
+    EvalSummary {
+        results,
+        exact,
+        total_chars,
+        total_distance,
+        total_us,
+    }
+}
+
+/// Why a case converted wrong, for `jime eval --diagnose`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Miss {
+    /// JIME's words can't spell the expected text.
+    Unreachable,
+    /// The expected text scores better than the output, but the search dropped it.
+    Search,
+    /// The output scores better than the expected text.
+    Score,
+}
+
+/// Sorts each wrong result into a [`Miss`], with how much cheaper the output is
+/// than the expected text (negative for a search miss).
+pub fn diagnose(results: &[EvalResult]) -> Vec<(usize, Miss, i32)> {
+    let converter = Converter::isolated();
+    let mut out = Vec::new();
+    for (i, r) in results.iter().enumerate() {
+        if r.distance == 0 {
+            continue;
+        }
+        let (hira, raw) = if r.input.is_ascii() {
+            (
+                crate::romaji::romaji_to_hiragana(&r.input),
+                Some(r.input.as_str()),
+            )
+        } else {
+            (crate::kana::katakana_to_hiragana(&r.input), None)
+        };
+        let best = converter.explain(&hira, raw).first().map(|(c, _)| *c);
+        let gold = converter
+            .explain_target(&hira, raw, &r.expected)
+            .map(|(c, _)| c);
+        match (best, gold) {
+            (Some(b), Some(g)) if g < b => out.push((i, Miss::Search, g - b)),
+            (Some(b), Some(g)) => out.push((i, Miss::Score, g - b)),
+            _ => out.push((i, Miss::Unreachable, 0)),
+        }
+    }
+    out
+}
+
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let sub = prev[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = sub.min(prev[j] + 1).min(cur[j - 1] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
 pub struct BenchmarkSummary {
     pub mora_total: usize,
     pub mora_rank1_hits: usize,

@@ -26,14 +26,16 @@ pub mod ffi;
 pub mod grammar;
 pub mod history;
 pub mod kana;
+pub mod learned;
 pub mod lexicon;
 pub mod rerank;
 pub mod romaji;
 pub mod session;
+pub mod train;
 
 #[cfg(test)]
 mod tests {
-    use crate::benchmark::{run_benchmarks, SINGLE_MORA_ROMAJI};
+    use crate::benchmark::{parse_eval_cases, run_benchmarks, run_eval, SINGLE_MORA_ROMAJI};
     use crate::converter::Converter;
     use crate::ffi::{
         jime_session_candidate_count, jime_session_candidate_label, jime_session_candidate_surface,
@@ -48,7 +50,7 @@ mod tests {
         katakana_to_hiragana, to_fullwidth_ascii, to_halfwidth_ascii, to_halfwidth_katakana,
     };
     use crate::lexicon::Lexicon;
-    use crate::romaji::{romaji_to_hiragana, romaji_to_hiragana_stream};
+    use crate::romaji::{romaji_to_hiragana, romaji_to_hiragana_stream, spells_n_as_nn};
     use crate::session::{InputSession, KeyCommand, SessionState};
     use std::ffi::CStr;
     use std::ptr;
@@ -553,6 +555,375 @@ mod tests {
     }
 
     #[test]
+    fn test_restored_dictionary_words_are_offered() {
+        let conv = Converter::isolated();
+        let wara = conv.convert_romaji("wara");
+        assert_eq!(wara.segments[0].candidates[0].surface, "笑");
+
+        for (romaji, surface) in [
+            ("gyouza", "餃子"),
+            ("kata", "肩"),
+            ("shita", "舌"),
+            ("zeitaku", "贅沢"),
+            ("kyuukyo", "急遽"),
+            ("tsubuyaku", "呟く"),
+            ("kayui", "痒い"),
+            ("mikan", "蜜柑"),
+            ("inai", "以内"),
+            ("moushiwakenai", "申し訳ない"),
+        ] {
+            let res = conv.convert_romaji(romaji);
+            assert!(
+                res.segments.len() == 1
+                    && res.segments[0]
+                        .candidates
+                        .iter()
+                        .any(|c| c.surface == surface),
+                "{} should offer {}",
+                romaji,
+                surface
+            );
+        }
+    }
+
+    #[test]
+    fn test_noun_followed_by_aru_or_gozaimasen() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("mondaiarimasen", "問題ありません"),
+            ("shikataarimasen", "仕方ありません"),
+            ("moushiwakearimasen", "申し訳ありません"),
+            ("moushiwakegozaimasen", "申し訳ございません"),
+            ("mondaiaru", "問題ある"),
+            ("wanchannaru", "ワンチャンある"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_adjective_sou_and_sugiru_forms() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("tanoshisou", "楽しそう"),
+            ("oishisou", "美味しそう"),
+            ("muzukashisou", "難しそう"),
+            ("yosasou", "良さそう"),
+            ("tanoshisouna", "楽しそうな"),
+            ("genkisouna", "元気そうな"),
+            ("tanoshisugiru", "楽しすぎる"),
+            ("emosugitenaita", "エモすぎて泣いた"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+        // A derived form never pushes out the word that owns the reading.
+        assert_eq!(conv.convert_romaji("kawaisou").surface(), "可哀想");
+    }
+
+    #[test]
+    fn test_passive_and_causative_forms() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("torareta", "取られた"),
+            ("iwareta", "言われた"),
+            ("shikarareta", "叱られた"),
+            ("uragirareta", "裏切られた"),
+            ("shinjirarenai", "信じられない"),
+            ("torareteshimatta", "取られてしまった"),
+            ("kidokusuru-sareta", "既読スルーされた"),
+            ("benkyousaserareta", "勉強させられた"),
+            ("tabesaseta", "食べさせた"),
+            ("matasetesumimasen", "待たせてすみません"),
+            ("saseteitadakimasu", "させていただきます"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+        // Whole verbs ending in れ/せ stay whole: not 突か+れて, 沸か+れそう, 会わ+せる.
+        for (romaji, expected) in [
+            ("tsukareta", "疲れた"),
+            ("tsukarete", "疲れて"),
+            ("wakaresou", "分かれそう"),
+            ("awaseru", "合わせる"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_verb_and_na_adjective_sou_forms() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("ochisouninatta", "落ちそうになった"),
+            ("furisounasora", "降りそうな空"),
+            ("dekisouninai", "できそうにない"),
+            ("shizukasouni", "静かそうに"),
+            ("genkisouni", "元気そうに"),
+            // Nouns read そう stay nouns.
+            ("kaisou", "階層"),
+            ("hassouni", "発送に"),
+            ("shouhinnohassouni", "商品の発送に"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_nn_typist_keeps_n_before_vowel() {
+        assert!(spells_n_as_nn("itibannannteisiteiru"));
+        assert!(spells_n_as_nn("kenn"));
+        assert!(!spells_n_as_nn("minna"));
+        assert!(!spells_n_as_nn("shinnyuu"));
+
+        let conv = Converter::isolated();
+        // "annte" shows nn means ん, so "bannann" is ばんあん, not ばんなん (一番何呈).
+        assert_eq!(
+            conv.convert_romaji("itibannannteisiteiru").surface(),
+            "一番安定している"
+        );
+        // Typists who write ん as a single n still get ん+vowel repaired.
+        assert_eq!(conv.convert_romaji("minna").surface(), "みんな");
+        assert_eq!(conv.convert_romaji("annai").surface(), "案内");
+    }
+
+    #[test]
+    fn test_na_adjective_forms_and_amount_suffix() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("kakujitsuniugoku", "確実に動く"),
+            ("shinchounihakobu", "慎重に運ぶ"),
+            ("osharenamisedesu", "おしゃれな店です"),
+            ("3mannenntikakutotakaikedo", "3万円近くと高いけど"),
+            ("ichijikanchikakukakatta", "一時間近くかかった"),
+            // A rare reading gets no forms: 下手 read したて doesn't split 仕立て直し.
+            ("shitatenaoshi", "仕立て直し"),
+            ("ikinikuku", "行きにくく"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_tech_terms() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("tyuukeiki", "中継器"),
+            ("oyakitokoki", "親機と子機"),
+            ("hikarikaisen", "光回線"),
+            ("joutyouka", "冗長化"),
+            ("shikiichi", "閾値"),
+            ("modorichi", "戻り値"),
+            ("nidankaininshou", "二段階認証"),
+            ("zenkaku", "全角"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+        let relay = conv.convert_romaji("tyuukeiki");
+        assert!(relay.segments[0]
+            .candidates
+            .iter()
+            .any(|c| c.surface == "中継機"));
+    }
+
+    #[test]
+    fn test_words_are_not_split_into_scraps() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            // A unit needs a number before it: not 回+周, 相+枚.
+            ("kaishuu", "回収"),
+            ("aimai", "曖昧"),
+            ("nijuugobyou", "二十五秒"),
+            // 第 and 約 count something: not 第+成功, 約+割.
+            ("daiseikou", "大成功"),
+            ("yakuwari", "役割"),
+            // A collocation for 橋の端 must not fire on 橋 read きょう.
+            ("kyounohanashi", "今日の話"),
+            ("kyouikuyo", "今日行くよ"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_casual_grammar() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("itteru", "言ってる"),
+            ("kikeyo", "聞けよ"),
+            ("tabeyou", "食べよう"),
+            ("benkyoushinakya", "勉強しなきゃ"),
+            ("ittekimasu", "行ってきます"),
+            ("onakasuita", "お腹空いた"),
+            ("gohantabetai", "ご飯食べたい"),
+            ("ashitamadenishiage", "明日までに仕上げ"),
+            ("toukyoukaranotegami", "東京からの手紙"),
+            ("kihontekinakangae", "基本的な考え"),
+            ("jikangaarebaiku", "時間があれば行く"),
+            ("tabetakereba", "食べたければ"),
+            ("mondaiganaikakakuninshite", "問題がないか確認して"),
+            ("sorehakinishinaihougaii", "それは気にしないほうがいい"),
+            ("nankasaikinsamui", "なんか最近寒い"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_foreign_and_stretched_sounds_stay_whole() {
+        let conv = Converter::isolated();
+        // ゔぁ and てぃ only occur in loanwords and names: one katakana word.
+        assert_eq!(
+            conv.convert_romaji("varenthina").surface(),
+            "ヴァレンティナ"
+        );
+        assert_eq!(
+            conv.convert_romaji("varenthi-nasan").surface(),
+            "ヴァレンティーナさん"
+        );
+        // A small vowel that stretches the one before it stays kana.
+        assert_eq!(conv.convert_romaji("sugoxoi").surface(), "すごぉい");
+        assert_eq!(conv.convert_romaji("nexekiite").surface(), "ねぇ聞いて");
+        // Kana before the foreign sound that make a word of their own stay outside.
+        assert_eq!(
+            conv.convert_romaji("syeahausunouxifi").surface(),
+            "シェアハウスのウィフィ"
+        );
+    }
+
+    #[test]
+    fn test_kana_numbers_lose_to_words() {
+        let conv = Converter::isolated();
+        // A word wins over a number with the same reading.
+        for (romaji, expected) in [
+            ("kyuuen", "救援"),
+            ("gokai", "誤解"),
+            ("sanpo", "散歩"),
+            ("sansei", "賛成"),
+            ("nihon", "日本"),
+            ("niwa", "庭"),
+            ("kyuuri", "きゅうり"),
+            ("kagiri", "限り"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+        // Numbers, dates and clock times still come out whole.
+        for (romaji, expected) in [
+            ("sannin", "三人"),
+            ("gofunmatte", "五分待って"),
+            ("kyuusennen", "九千円"),
+            ("gogatsunijuugonichi", "五月二十五日"),
+            ("nisennijuurokunengogatsu", "二千二十六年五月"),
+            ("sangatsuhatsuka", "三月二十日"),
+            ("kaigihasanjikaradesu", "会議は三時からです"),
+            ("nijiniaou", "二時に会おう"),
+            ("nankaikayatteiru", "何回かやっている"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_spelling_choices() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            // The honorific prefix is written in kana.
+            ("goiken", "ご意見"),
+            ("gosiji", "ご指示"),
+            ("karada", "体"),
+            ("buffe", "ブッフェ"),
+            ("irinakaeki", "いりなか駅"),
+            ("hosyutekinamenmoarune", "保守的な面もあるね"),
+            ("atuikara", "暑いから"),
+            ("mataaou", "また会おう"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_particle_context_picks_the_verb() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("reizoukonihaitteru", "冷蔵庫に入ってる"),
+            ("karenihaittenai", "彼には言ってない"),
+            ("ekinituitaraosiete", "駅に着いたら教えて"),
+            ("nemurinituku", "眠りにつく"),
+            ("hisasiburiniaeteuresikatta", "久しぶりに会えて嬉しかった"),
+            ("aeteiwanakatta", "あえて言わなかった"),
+            ("osakenomeru", "お酒飲める"),
+            ("mataaerutoiine", "また会えるといいね"),
+            ("kanjigayomenai", "漢字が読めない"),
+            ("hagaitai", "歯が痛い"),
+            ("igaitai", "胃が痛い"),
+            ("kinisinaidene", "気にしないでね"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_determiner_alone_converts() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("kono", "この"),
+            ("kireina", "綺麗な"),
+            ("ookina", "大きな"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+    }
+
+    #[test]
+    fn test_www_is_laughter_not_sokuon() {
+        assert_eq!(romaji_to_hiragana("www"), "ｗｗｗ");
+        assert_eq!(romaji_to_hiragana("kusaww"), "くさｗｗ");
+        assert_eq!(romaji_to_hiragana("ww."), "ｗｗ。");
+        assert_eq!(romaji_to_hiragana("wwa"), "っわ");
+        // While typing, two w may still be っ before a vowel.
+        let typing = romaji_to_hiragana_stream("ww", false);
+        assert_eq!(
+            (typing.converted.as_str(), typing.pending.as_str()),
+            ("っ", "w")
+        );
+
+        let conv = Converter::isolated();
+        assert_eq!(
+            conv.convert_romaji("tanoshikattawww").surface(),
+            "楽しかったｗｗｗ"
+        );
+        let www = conv.convert_romaji("www");
+        assert_eq!(www.surface(), "ｗｗｗ");
+        assert!(www.segments[0]
+            .candidates
+            .iter()
+            .any(|c| c.surface == "www"));
+    }
+
+    #[test]
+    fn test_internet_words() {
+        let conv = Converter::isolated();
+        for (romaji, expected) in [
+            ("gacha", "ガチャ"),
+            ("oshigatoutoi", "推しが尊い"),
+            ("oshishikakatan", "推ししか勝たん"),
+            ("bazuttatsui-to", "バズったツイート"),
+            ("guguttekudasai", "ググってください"),
+            ("kidokusuru-sareta", "既読スルーされた"),
+            ("chuunibyou", "中二病"),
+            ("kakkowara", "（笑）"),
+            ("zettosedai", "Z世代"),
+        ] {
+            assert_eq!(conv.convert_romaji(romaji).surface(), expected);
+        }
+        // On a reading shared with an ordinary word, the ordinary word stays first.
+        let ikiru = conv.convert_romaji("ikiru");
+        assert_eq!(ikiru.surface(), "生きる");
+        assert!(ikiru.segments[0]
+            .candidates
+            .iter()
+            .any(|c| c.surface == "イキる"));
+    }
+
+    #[test]
     fn test_romaji_c_q_rows_and_z_symbols() {
         assert_eq!(romaji_to_hiragana("cacicuceco"), "かしくせこ");
         assert_eq!(romaji_to_hiragana("qaqiquqeqo"), "くぁくぃくくぇくぉ");
@@ -729,6 +1100,110 @@ mod tests {
     }
 
     #[test]
+    fn test_history_learns_only_what_the_user_chose() {
+        fn type_and_convert(sess: &mut InputSession, romaji: &str) -> String {
+            for ch in romaji.chars() {
+                sess.handle_key(KeyCommand::Char(ch));
+            }
+            let r = sess.handle_key(KeyCommand::Space);
+            r.preedit.iter().map(|p| p.text.as_str()).collect()
+        }
+
+        // Accepting JIME's suggestion teaches nothing: however often 今日は is typed,
+        // 今日 gets no cheaper and 教会 is not split into 今日+会.
+        let mut sess = InputSession::new();
+        for _ in 0..12 {
+            assert_eq!(type_and_convert(&mut sess, "kyouha"), "今日は");
+            sess.handle_key(KeyCommand::Enter);
+        }
+        assert!(sess.converter().history().selections.is_empty());
+        assert_eq!(type_and_convert(&mut sess, "kyoukainiiku"), "教会に行く");
+        sess.handle_key(KeyCommand::Enter);
+
+        // Picking another candidate does: 汽車 for きしゃ, once.
+        let r = {
+            for ch in "kisha".chars() {
+                sess.handle_key(KeyCommand::Char(ch));
+            }
+            sess.handle_key(KeyCommand::Space)
+        };
+        assert_ne!(r.candidates[0].surface, "汽車");
+        let idx = r
+            .candidates
+            .iter()
+            .position(|c| c.surface == "汽車")
+            .expect("汽車 is a candidate for きしゃ");
+        sess.handle_key(KeyCommand::SelectCandidate(idx));
+        assert_eq!(sess.converter().history().selections["きしゃ"]["汽車"], 1);
+        assert_eq!(type_and_convert(&mut sess, "kisha"), "汽車");
+        sess.handle_key(KeyCommand::Enter);
+        // Taking it as the suggestion afterwards is not another pick.
+        assert_eq!(sess.converter().history().selections["きしゃ"]["汽車"], 1);
+
+        // A segment the user resized is their choice too.
+        let mut sess = InputSession::new();
+        type_and_convert(&mut sess, "kyouhaame");
+        sess.handle_key(KeyCommand::ShiftLeft);
+        sess.handle_key(KeyCommand::Enter);
+        assert!(sess.converter().history().selections.contains_key("きょう"));
+
+        // So is a forced katakana form.
+        let mut sess = InputSession::new();
+        for ch in "tesuto".chars() {
+            sess.handle_key(KeyCommand::Char(ch));
+        }
+        sess.handle_key(KeyCommand::F7);
+        sess.handle_key(KeyCommand::Enter);
+        assert_eq!(sess.converter().history().selections["てすと"]["テスト"], 1);
+    }
+
+    #[test]
+    fn test_a_pick_comes_first_for_its_segment_and_context_decides_the_rest() {
+        let mut conv = Converter::new();
+        let convert = |conv: &Converter, kana: &str| conv.convert_hiragana(kana, None).surface();
+        assert_eq!(convert(&conv, "あめ"), "雨");
+        conv.history_mut().record_selection("あめ", "飴");
+        // The same segment again gives what was picked for it.
+        assert_eq!(convert(&conv, "あめ"), "飴");
+        // In another segment the pick only tips the balance, and rain still falls.
+        assert_eq!(convert(&conv, "あめがふっている"), "雨が降っている");
+        // Picked for that segment too, it comes first there as well...
+        conv.history_mut().record_segment("あめが", "飴が");
+        let res = conv.convert_hiragana("あめがふっている", None);
+        assert_eq!(res.surface(), "飴が降っている");
+        assert_eq!(res.sentence_candidates[0], "飴が降っている");
+        assert!(res.sentence_candidates[1..].contains(&"雨が降っている".to_string()));
+        // ...until the other spelling is picked for it; then the words around decide.
+        conv.history_mut().record_segment("あめが", "雨が");
+        assert_eq!(convert(&conv, "あめがふっている"), "雨が降っている");
+
+        // A pick doesn't make its word cheap enough to split longer words.
+        conv.history_mut().record_selection("きょう", "京");
+        assert_eq!(convert(&conv, "きょうかい"), "教会");
+    }
+
+    #[test]
+    fn test_history_file_from_0_1_0_is_kept_but_not_used() {
+        let dir = std::env::temp_dir().join(format!("jime_hist_v1_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history.json");
+        // 0.1.0 counted every committed segment under `selections`.
+        std::fs::write(&file, r#"{"selections":{"きょう":{"今日":10}}}"#).unwrap();
+        let mut hist = UserHistory::load_from_paths(Some(&file), None);
+        assert!(hist.selections.is_empty());
+        assert_eq!(hist.selection_bonus("きょう", "今日"), 0);
+        assert_eq!(hist.selections_v1["きょう"]["今日"], 10);
+
+        hist.record_selection("たくみ", "拓海");
+        hist.save_history_to(Some(&file));
+        let again = UserHistory::load_from_paths(Some(&file), None);
+        assert_eq!(again.selections["たくみ"]["拓海"], 1);
+        assert!(again.selection_bonus("たくみ", "拓海") < 0);
+        assert_eq!(again.selections_v1["きょう"]["今日"], 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_history_store_shared_and_dictionary_reload() {
         use crate::history::HistoryStore;
         use std::sync::Arc;
@@ -825,6 +1300,113 @@ mod tests {
         assert!(is_single_mora_hiragana("あ"));
         assert!(is_single_mora_hiragana("しゃ"));
         assert!(!is_single_mora_hiragana("あい"));
+    }
+
+    #[test]
+    fn test_anchor_conversions_stay_right() {
+        // eval/anchors.tsv lists conversions that must stay right; `jime train`
+        // keeps them right too when it relearns data/learned_costs.tsv.
+        let cases = parse_eval_cases(include_str!("../eval/anchors.tsv"));
+        assert!(cases.len() > 250);
+        let wrong: Vec<String> = run_eval(&cases)
+            .results
+            .iter()
+            .filter(|r| r.distance > 0)
+            .map(|r| format!("{}: {} (expected {})", r.input, r.actual, r.expected))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn test_learned_costs_round_trip() {
+        use crate::grammar::Pos;
+        use crate::learned::{Feature, LearnedCosts};
+        let mut learned = LearnedCosts::default();
+        learned.add(&Feature::Word("かみ".into(), "紙".into(), Pos::Noun), -20);
+        learned.add(&Feature::Pair("".into(), "紙".into()), 7);
+        learned.add(
+            &Feature::Colloc("髪".into(), "を".into(), "切る".into()),
+            -40,
+        );
+        let again = LearnedCosts::parse(&learned.to_tsv());
+        assert_eq!(again.len(), 3);
+        assert_eq!(again.word("かみ", "紙", Pos::Noun), -20);
+        assert_eq!(again.word("かみ", "紙", Pos::Pronoun), 0);
+        assert_eq!(again.pair("", "紙"), 7);
+        assert_eq!(
+            again.colloc_ids(again.id("髪"), again.id("を"), again.id("切る")),
+            -40
+        );
+        assert_eq!(Pos::from_name("VerbKatei"), Some(Pos::VerbKatei));
+        assert_eq!(Pos::from_name("Nope"), None);
+
+        // Every kind survives being written and read back.
+        let mut all = LearnedCosts::default();
+        let features = [
+            Feature::Word("かみ".into(), "紙".into(), Pos::Noun),
+            Feature::Pair("紙".into(), "を".into()),
+            Feature::Colloc("髪".into(), "を".into(), "切る".into()),
+            Feature::PosNext(Pos::Noun, "を".into()),
+            Feature::PrevPos("を".into(), Pos::VerbRentai),
+            Feature::Band(Pos::Noun, 7),
+            Feature::PosPos(Pos::Noun, Pos::ParticleCase),
+            Feature::Trigger("髪".into(), "切る".into()),
+        ];
+        for (i, f) in features.iter().enumerate() {
+            all.add(f, -10 - i as i32);
+        }
+        let again = LearnedCosts::parse(&all.to_tsv());
+        assert_eq!(again.len(), features.len());
+        for (i, f) in features.iter().enumerate() {
+            assert_eq!(again.weight(f), -10 - i as i32, "{:?}", f);
+        }
+    }
+
+    #[test]
+    fn test_learned_corrections_apply_where_path_features_says() {
+        // `jime train` credits a path with the corrections `path_features` lists, so
+        // the lattice has to charge exactly those: give each correction of a path
+        // its own bonus and the path must get cheaper by their sum.
+        use crate::grammar::Pos;
+        use crate::learned::{path_features, Feature, LearnedCosts};
+        use std::collections::HashMap;
+        let conv = Converter::isolated();
+        let empty = LearnedCosts::default();
+        for hira in [
+            "きょうはあめがふっているのでかさをもっていきます。",
+            "わたしはがっこうでにほんごをべんきょうしました",
+            "れいぞうこにぴくるすのはいったびんがある",
+            "かれはそのじこでひだりあしをけがした、とききました",
+            "あしたのごご３じにえきでまちあわせしよう",
+        ] {
+            let (base_cost, base) = conv
+                .best_paths(hira, None, &empty, None)
+                .into_iter()
+                .next()
+                .expect("a path");
+            let text: String = base.iter().map(|t| t.surface.as_str()).collect();
+            let mut counts: HashMap<Feature, i32> = HashMap::new();
+            for f in path_features(&base) {
+                *counts.entry(f).or_default() += 1;
+            }
+            let mut learned = LearnedCosts::default();
+            let mut expected = 0;
+            for (i, (f, n)) in counts.iter().enumerate() {
+                let bonus = -(1 + (i as i32 % 9));
+                learned.add(f, bonus);
+                expected += n * bonus;
+            }
+            let (cost, path) = conv
+                .best_paths(hira, None, &learned, Some(&text))
+                .into_iter()
+                .next()
+                .expect("the same path");
+            let words = |p: &[crate::rerank::TokenSpan]| -> Vec<(String, Pos)> {
+                p.iter().map(|t| (t.surface.clone(), t.pos)).collect()
+            };
+            assert_eq!(words(&path), words(&base), "{}", hira);
+            assert_eq!(cost - base_cost, expected, "{}", hira);
+        }
     }
 
     #[test]

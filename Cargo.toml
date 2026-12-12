@@ -1,10 +1,10 @@
 [package]
 name = "jime"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Takumi Yamada <139031361+takumiymd@users.noreply.github.com>"]
 description = "JIME: Contextual Japanese Input Method Engine and kana-kanji converter for Linux"
-license = "MIT AND BSD-3-Clause AND NAIST-2003"
+license = "MIT AND BSD-3-Clause AND NAIST-2003 AND CC-BY-2.0"
 repository = "https://github.com/takumiymd/jime"
 homepage = "https://github.com/takumiymd/jime"
 readme = "README.md"

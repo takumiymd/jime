@@ -1,4 +1,6 @@
 use crate::grammar::Pos;
+use crate::kana::is_hiragana_char;
+use crate::learned::FastMap;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -9,6 +11,20 @@ pub struct LexEntry {
     pub lemma: String,
     pub pos: Pos,
     pub cost: i32,
+    /// [`cost_band`] of the word's cost before any learned correction.
+    pub band: u8,
+}
+
+/// About how many readings the dictionary ends up with, to size its table once.
+const READINGS_HINT: usize = 300_000;
+
+pub const COST_BANDS: usize = 64;
+
+/// The band a dictionary cost falls in. Words in one band are about equally common;
+/// `jime train` learns a correction per part of speech and band, which spreads common
+/// and rare words further apart than the dictionary's narrow cost range.
+pub fn cost_band(cost: i32) -> u8 {
+    (cost.clamp(0, 8 * COST_BANDS as i32 - 1) / 8) as u8
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +43,7 @@ enum VerbClass {
 }
 
 pub struct Lexicon {
-    by_reading: HashMap<String, Vec<LexEntry>>,
+    by_reading: FastMap<String, Vec<LexEntry>>,
     max_reading_bytes: usize,
 }
 
@@ -71,6 +87,7 @@ impl Lexicon {
                 lemma: lemma.to_string(),
                 pos,
                 cost,
+                band: cost_band(cost),
             });
         }
     }
@@ -120,13 +137,7 @@ impl Lexicon {
         }
         let katei_r = format!("{}{}ば", stem_r, end_katei);
         let katei_s = format!("{}{}ば", stem_s, end_katei);
-        self.add(
-            &katei_r,
-            &katei_s,
-            &lemma,
-            Pos::ParticleConj,
-            base_cost + 25,
-        );
+        self.add(&katei_r, &katei_s, &lemma, Pos::VerbKatei, base_cost + 25);
 
         let te_r = format!("{}{}", stem_r, end_te);
         let te_s = format!("{}{}", stem_s, end_te);
@@ -138,7 +149,39 @@ impl Lexicon {
 
         let tara_r = format!("{}{}", stem_r, end_tara);
         let tara_s = format!("{}{}", stem_s, end_tara);
-        self.add(&tara_r, &tara_s, &lemma, Pos::ParticleConj, base_cost + 35);
+        self.add(&tara_r, &tara_s, &lemma, Pos::VerbKatei, base_cost + 35);
+
+        // 〜たり (読んだり, 食べたり) behaves like a て-form: 読んだりする.
+        self.add(
+            &format!("{}り", ta_r),
+            &format!("{}り", ta_s),
+            &lemma,
+            Pos::VerbTeForm,
+            base_cost + 25,
+        );
+
+        // Imperative (聞け, 食べろ) and volitional (行こう, 食べよう).
+        let (end_imperative, end_volitional) = match class {
+            VerbClass::Ichidan => ("ろ", "よう"),
+            VerbClass::GodanU => ("え", "おう"),
+            VerbClass::GodanKu | VerbClass::GodanIku => ("け", "こう"),
+            VerbClass::GodanGu => ("げ", "ごう"),
+            VerbClass::GodanSu => ("せ", "そう"),
+            VerbClass::GodanTsu => ("て", "とう"),
+            VerbClass::GodanNu => ("ね", "のう"),
+            VerbClass::GodanBu => ("べ", "ぼう"),
+            VerbClass::GodanMu => ("め", "もう"),
+            VerbClass::GodanRu => ("れ", "ろう"),
+        };
+        for (ending, extra) in [(end_imperative, 30), (end_volitional, 20)] {
+            self.add(
+                &format!("{}{}", stem_r, ending),
+                &format!("{}{}", stem_s, ending),
+                &lemma,
+                Pos::VerbRentai,
+                base_cost + extra,
+            );
+        }
 
         self.add(
             &format!("{}ます", renyo_r),
@@ -224,6 +267,125 @@ impl Lexicon {
             Pos::VerbRentai,
             base_cost + 14,
         );
+
+        // Spoken contractions of てしまう and ておく: 読んじゃった, 書いちゃう, 買っとく,
+        // 開けといて.
+        {
+            let voiced = end_te.ends_with('で');
+            let (cha, to) = if voiced {
+                ("じゃ", "ど")
+            } else {
+                ("ちゃ", "と")
+            };
+            let onbin_r = &te_r[..te_r.len() - 'て'.len_utf8()];
+            let onbin_s = &te_s[..te_s.len() - 'て'.len_utf8()];
+            let forms: [(&str, &str, Pos, i32); 13] = [
+                (cha, "う", Pos::VerbRentai, 24),
+                (cha, "った", Pos::VerbRentai, 22),
+                (cha, "って", Pos::VerbTeForm, 26),
+                (cha, "います", Pos::VerbRentai, 26),
+                (cha, "いました", Pos::VerbRentai, 26),
+                // ては said as ちゃ (聞いちゃだめ, 行っちゃいけない), and ちゃう's
+                // imperative and volitional (言っちゃえ, 買っちゃおう).
+                (cha, "", Pos::VerbKatei, 32),
+                (cha, "え", Pos::VerbRentai, 32),
+                (cha, "おう", Pos::VerbRentai, 30),
+                (to, "く", Pos::VerbRentai, 26),
+                (to, "いた", Pos::VerbRentai, 26),
+                (to, "いて", Pos::VerbTeForm, 26),
+                (to, "こう", Pos::VerbRentai, 28),
+                (to, "かない", Pos::Adjective, 30),
+            ];
+            for (head, tail, pos, extra) in forms {
+                self.add(
+                    &format!("{}{}{}", onbin_r, head, tail),
+                    &format!("{}{}{}", onbin_s, head, tail),
+                    &lemma,
+                    pos,
+                    base_cost + extra,
+                );
+            }
+        }
+    }
+
+    /// Like `add_verb`, but a form only fills a gap: it is skipped when its reading
+    /// already has the same surface and part of speech, and otherwise ranks after
+    /// every word already on that reading (係り goes after 係 for かかり).
+    fn add_verb_filling_gaps(&mut self, stem_r: &str, stem_s: &str, class: VerbClass, cost: i32) {
+        let mut forms = Lexicon {
+            by_reading: FastMap::default(),
+            max_reading_bytes: 0,
+        };
+        forms.add_verb(stem_r, stem_s, class, cost);
+        self.fill_gaps(forms);
+    }
+
+    /// The forms of a する verb written with one kanji (達する, 窮する, 愛する): the
+    /// kanji is not a word on its own, so 達+した can't be built from a noun. Forms
+    /// only fill gaps, like `add_verb_filling_gaps`.
+    fn add_suru_verb_filling_gaps(&mut self, stem_r: &str, stem_s: &str, cost: i32) {
+        let mut forms = Lexicon {
+            by_reading: FastMap::default(),
+            max_reading_bytes: 0,
+        };
+        let lemma = format!("{}する", stem_s);
+        let endings: [(&str, Pos, i32); 20] = [
+            ("し", Pos::VerbRenyokei, 20),
+            ("して", Pos::VerbTeForm, 10),
+            ("した", Pos::VerbRentai, 15),
+            ("したら", Pos::VerbKatei, 35),
+            ("したり", Pos::VerbTeForm, 25),
+            ("しない", Pos::Adjective, 14),
+            ("しなかった", Pos::VerbRentai, 18),
+            ("します", Pos::VerbRentai, 12),
+            ("しました", Pos::VerbRentai, 14),
+            ("しません", Pos::VerbRentai, 16),
+            ("したい", Pos::Adjective, 14),
+            ("しよう", Pos::VerbRentai, 20),
+            ("すれば", Pos::VerbKatei, 25),
+            ("している", Pos::VerbRentai, 16),
+            ("しています", Pos::VerbRentai, 16),
+            ("していた", Pos::VerbRentai, 18),
+            ("される", Pos::VerbRentai, 22),
+            ("された", Pos::VerbRentai, 24),
+            ("されて", Pos::VerbTeForm, 24),
+            ("せず", Pos::VerbTeForm, 26),
+        ];
+        for (ending, pos, extra) in endings {
+            forms.add(
+                &format!("{}{}", stem_r, ending),
+                &format!("{}{}", stem_s, ending),
+                &lemma,
+                pos,
+                cost + extra,
+            );
+        }
+        self.fill_gaps(forms);
+    }
+
+    /// Adds each form in `forms` unless its reading already has that surface and
+    /// part of speech, ranking it after every word already on the reading.
+    fn fill_gaps(&mut self, forms: Lexicon) {
+        // The map has no set order; sort so equal costs rank the same on every run.
+        let mut forms: Vec<LexEntry> = forms.by_reading.into_values().flatten().collect();
+        forms.sort_by(|a, b| {
+            (&a.reading, a.cost, &a.surface).cmp(&(&b.reading, b.cost, &b.surface))
+        });
+        for form in forms {
+            let existing = self.lookup(&form.reading);
+            if existing
+                .iter()
+                .any(|e| e.surface == form.surface && e.pos == form.pos)
+            {
+                continue;
+            }
+            let cost = existing
+                .iter()
+                .map(|e| e.cost + 1)
+                .max()
+                .map_or(form.cost, |after| form.cost.max(after));
+            self.add(&form.reading, &form.surface, &form.lemma, form.pos, cost);
+        }
     }
 
     fn add_adj(&mut self, stem_r: &str, stem_s: &str, base_cost: i32) {
@@ -246,7 +408,7 @@ impl Lexicon {
             &format!("{}くて", stem_r),
             &format!("{}くて", stem_s),
             &lemma,
-            Pos::ParticleConj,
+            Pos::VerbKatei,
             base_cost + 25,
         );
         self.add(
@@ -260,7 +422,7 @@ impl Lexicon {
             &format!("{}ければ", stem_r),
             &format!("{}ければ", stem_s),
             &lemma,
-            Pos::ParticleConj,
+            Pos::VerbKatei,
             base_cost + 35,
         );
         self.add(
@@ -272,9 +434,263 @@ impl Lexicon {
         );
     }
 
+    /// Loads `reading<TAB>surface<TAB>code<TAB>cost` lines. Lines starting with `#` are comments.
+    /// Verb codes: V works out the conjugation class from the spelling; 5 (五段, Godan)
+    /// and 1 (一段, Ichidan) state it for verbs whose spelling fits both (焦る, 身にしみる).
+    fn load_tsv(&mut self, text: &str) {
+        for line in text.lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            let (Some(r), Some(s), Some(code), Some(cost_s)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(cost) = cost_s.parse::<i32>() else {
+                continue;
+            };
+            let pos = match code {
+                "N" => Pos::Noun,
+                "S" => Pos::NounSahen,
+                "A" => Pos::NounNa,
+                "P" => Pos::ProperNoun,
+                "R" => Pos::Pronoun,
+                "T" => Pos::TemporalNoun,
+                "F" => Pos::FormalNoun,
+                "C" => Pos::Counter,
+                "X" => Pos::Suffix,
+                "Q" => Pos::Prefix,
+                "D" => Pos::Adverb,
+                "E" => Pos::Determiner,
+                "J" => Pos::Conjunction,
+                "I" => Pos::Adjective,
+                "K" => Pos::AdjectiveKu,
+                "V" | "5" | "1" => Pos::VerbRentai,
+                "Y" => Pos::VerbRenyokei,
+                _ => Pos::Noun,
+            };
+            self.add_word(r, s, pos, cost);
+            if code == "I" && r.ends_with('い') && s.ends_with('い') && r.chars().count() >= 3 {
+                let sr = &r[..r.len() - 'い'.len_utf8()];
+                let ss = &s[..s.len() - 'い'.len_utf8()];
+                self.add_adj(sr, ss, cost);
+            } else if code == "V"
+                && r.ends_with("する")
+                && s.ends_with("する")
+                && s.chars().rev().nth(2).is_some_and(is_kanji)
+            {
+                let (sr, ss) = (&r[..r.len() - "する".len()], &s[..s.len() - "する".len()]);
+                self.add_suru_verb_filling_gaps(sr, ss, cost);
+            } else if matches!(code, "V" | "5" | "1")
+                && s.chars().count() >= 2
+                && (r.chars().count() >= 3 || short_verb_conjugates(r, s, cost))
+            {
+                let class = match code {
+                    "5" => godan_class(r, s),
+                    "1" => (r.ends_with('る') && s.ends_with('る')).then_some(VerbClass::Ichidan),
+                    _ => verb_class(r, s),
+                };
+                if let Some(vc) = class {
+                    let last = r.chars().last().map_or(0, char::len_utf8);
+                    let (stem_r, stem_s) = (&r[..r.len() - last], &s[..s.len() - last]);
+                    // Verbs conjugated since JIME 0.1.0 (V verbs ending in う…む, or in る
+                    // after an え-row kana) keep every form. The rest only fill gaps, so
+                    // their forms don't push 係 or あたり out of the lattice.
+                    let before_ru = s.chars().rev().nth(1);
+                    let original = code == "V"
+                        && r.chars().count() >= 3
+                        && (!r.ends_with('る')
+                            || before_ru.is_some_and(|c| {
+                                is_hiragana_char(c) && kana_vowel(c) == Some('e')
+                            }));
+                    if original {
+                        self.add_verb(stem_r, stem_s, vc, cost);
+                    } else {
+                        self.add_verb_filling_gaps(stem_r, stem_s, vc, cost);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds "looks ..." (楽しそう) and "too ..." (ヤバすぎ) forms of every adjective.
+    /// A derived form never outranks a word that already has its reading, so
+    /// かわいそう stays 可哀想 first.
+    fn add_adjective_derivatives(&mut self) {
+        let mut adjectives: Vec<(String, String, String, i32)> = Vec::new();
+        for list in self.by_reading.values() {
+            for e in list {
+                if e.pos != Pos::Adjective || e.surface != e.lemma || e.reading == "いい" {
+                    continue;
+                }
+                if let (Some(r), Some(s)) =
+                    (e.reading.strip_suffix('い'), e.surface.strip_suffix('い'))
+                {
+                    if !r.is_empty() && !s.is_empty() {
+                        adjectives.push((r.to_string(), s.to_string(), e.surface.clone(), e.cost));
+                    }
+                }
+            }
+        }
+        // The map has no set order; sort so ties (暑そう, 熱そう) rank the same on every run.
+        adjectives.sort_by(|a, b| (a.3, &a.0, &a.1).cmp(&(b.3, &b.0, &b.1)));
+
+        const GARU_MAX_COST: i32 = 205;
+        const GARU_STEMS: [&str; 13] = [
+            "こわ",
+            "いた",
+            "さむ",
+            "あつ",
+            "つよ",
+            "おもしろ",
+            "ねむ",
+            "ねむた",
+            "けむた",
+            "かゆ",
+            "えら",
+            "めんどうくさ",
+            "おもた",
+        ];
+        let mut feeling_stems: Vec<(String, String, i32)> = Vec::new();
+        let mut quality_nouns: Vec<(String, String, String, i32)> = Vec::new();
+        let mut derived: Vec<(String, String, String, Pos, i32)> = Vec::new();
+        for (r, s, lemma, cost) in adjectives {
+            // よい and ない take さ before そう: よさそう, なさそう. ない also before すぎる.
+            let sou_infix = if r == "よ" || r == "な" { "さ" } else { "" };
+            let sugi_infix = if r == "な" { "さ" } else { "" };
+            let sugiru = format!("{}{}すぎる", s, sugi_infix);
+            // Kana spellings (よさそう) rank after kanji ones (良さそう).
+            let kana_penalty = if s.chars().all(|c| ('ぁ'..='ゖ').contains(&c)) {
+                20
+            } else {
+                0
+            };
+            let forms = [
+                (sou_infix, "そう", Pos::NounNa, 20, &lemma),
+                (sou_infix, "そうな", Pos::Determiner, 25, &lemma),
+                (sugi_infix, "すぎる", Pos::VerbRentai, 20, &sugiru),
+                (sugi_infix, "すぎ", Pos::Noun, 22, &sugiru),
+                (sugi_infix, "すぎた", Pos::VerbRentai, 25, &sugiru),
+                (sugi_infix, "すぎて", Pos::VerbTeForm, 25, &sugiru),
+            ];
+            // The noun of the quality (明るさ, 冷たさ), unless the dictionary lists it.
+            quality_nouns.push((
+                format!("{}さ", r),
+                format!("{}さ", s),
+                lemma.clone(),
+                cost + 24,
+            ));
+            // "Shows the feeling" (恥ずかしがる, 寒がり, 欲しがっている), for feelings
+            // and sensations: the common しい adjectives and a few others.
+            if (r.ends_with('し') && cost <= GARU_MAX_COST) || GARU_STEMS.contains(&r.as_str()) {
+                feeling_stems.push((format!("{}が", r), format!("{}が", s), cost + 30));
+            }
+            for (infix, ending, pos, extra, form_lemma) in forms {
+                derived.push((
+                    format!("{}{}{}", r, infix, ending),
+                    format!("{}{}{}", s, infix, ending),
+                    form_lemma.clone(),
+                    pos,
+                    cost + extra + kana_penalty,
+                ));
+            }
+        }
+        // Rank after the words that already had the reading, judged before any derived
+        // form is added, so derived forms keep their own order among themselves.
+        let derived: Vec<_> = derived
+            .into_iter()
+            .map(|(reading, surface, lemma, pos, cost)| {
+                let existing_best = self
+                    .by_reading
+                    .get(&reading)
+                    .and_then(|list| list.iter().map(|e| e.cost).min());
+                let cost = existing_best.map_or(cost, |best| cost.max(best + 1));
+                (reading, surface, lemma, pos, cost)
+            })
+            .collect();
+        for (reading, surface, lemma, pos, cost) in derived {
+            self.add(&reading, &surface, &lemma, pos, cost);
+        }
+        for (reading, surface, lemma, cost) in quality_nouns {
+            let existing = self.lookup(&reading);
+            if existing.iter().any(|e| e.surface == surface) {
+                continue;
+            }
+            let cost = existing
+                .iter()
+                .map(|e| e.cost + 1)
+                .min()
+                .map_or(cost, |after| cost.max(after));
+            self.add(&reading, &surface, &lemma, Pos::Noun, cost);
+        }
+        for (stem_r, stem_s, cost) in feeling_stems {
+            self.add_verb_filling_gaps(&stem_r, &stem_s, VerbClass::GodanRu, cost);
+        }
+    }
+
+    /// Adds the missing attributive and adverb forms (確実な, 確実に) of common
+    /// な-adjectives, ranked after words that already have the reading. Rare words and
+    /// readings are left out: 粋に would split 行きにくい, and 下手 read したて would
+    /// make したてなおし 下手な推し.
+    fn add_na_adjective_forms(&mut self) {
+        const MAX_COST: i32 = 215;
+        // Each spelling's cheapest reading (下手 → へた).
+        let mut main_reading: HashMap<&str, (i32, &str)> = HashMap::new();
+        for e in self.by_reading.values().flatten() {
+            if e.pos == Pos::NounNa && e.surface == e.lemma {
+                let best = main_reading
+                    .entry(&e.surface)
+                    .or_insert((e.cost, &e.reading));
+                if (e.cost, e.reading.as_str()) < *best {
+                    *best = (e.cost, &e.reading);
+                }
+            }
+        }
+        let mut forms: Vec<(String, String, String, Pos, i32)> = Vec::new();
+        for (surface, &(cost, reading)) in &main_reading {
+            if cost >= MAX_COST {
+                continue;
+            }
+            for (ending, pos, extra) in [("な", Pos::Determiner, 5), ("に", Pos::Adverb, 10)] {
+                forms.push((
+                    format!("{}{}", reading, ending),
+                    format!("{}{}", surface, ending),
+                    surface.to_string(),
+                    pos,
+                    cost + extra,
+                ));
+            }
+        }
+        // The map has no set order; sort so equal costs rank the same on every run.
+        forms.sort_by(|a, b| (a.4, &a.0, &a.1).cmp(&(b.4, &b.0, &b.1)));
+        let mut added = Vec::new();
+        for (reading, surface, lemma, pos, cost) in forms {
+            let existing = self.lookup(&reading);
+            if existing
+                .iter()
+                .any(|e| e.surface == surface && e.pos == pos)
+            {
+                continue;
+            }
+            let cost = existing
+                .iter()
+                .map(|e| e.cost + 1)
+                .min()
+                .map_or(cost, |after| cost.max(after));
+            added.push((reading, surface, lemma, pos, cost));
+        }
+        for (reading, surface, lemma, pos, cost) in added {
+            self.add(&reading, &surface, &lemma, pos, cost);
+        }
+    }
+
     fn build() -> Self {
+        // Slow to parse, so start now on another thread; needed once the words are in.
+        let learned = std::thread::spawn(crate::learned::LearnedCosts::global);
         let mut lex = Lexicon {
-            by_reading: HashMap::with_capacity(8192),
+            by_reading: FastMap::with_capacity_and_hasher(READINGS_HINT, Default::default()),
             max_reading_bytes: 0,
         };
 
@@ -290,6 +706,9 @@ impl Lexicon {
             ("より", "より", 100),
             ("の", "の", 75),
             ("や", "や", 105),
+            // An embedded question or "or" inside a sentence: あるか確認, 本か雑誌.
+            ("か", "か", 115),
+            ("かどうか", "かどうか", 70),
         ];
         for &(r, s, c) in particles_case {
             lex.add_word(r, s, Pos::ParticleCase, c);
@@ -312,8 +731,12 @@ impl Lexicon {
             ("くらい", "くらい", 95),
             ("ぐらい", "ぐらい", 95),
             ("など", "など", 95),
+            // "something like": 私なんか.
+            ("なんか", "なんか", 92),
             ("こそ", "こそ", 105),
             ("さえ", "さえ", 105),
+            // Spoken topic marker: それって何, 君って優しいね, 忘れたものって.
+            ("って", "って", 95),
             ("について", "について", 60),
             ("につきまして", "につきまして", 65),
             ("にかんして", "に関して", 65),
@@ -345,7 +768,10 @@ impl Lexicon {
             ("ても", "ても", 80),
             ("ながら", "ながら", 85),
             ("つつ", "つつ", 95),
+            ("ながらも", "ながらも", 85),
             ("たり", "たり", 85),
+            // Spoken quote: 行くって言ってた, 寒いってさ.
+            ("って", "って", 90),
         ];
         for &(r, s, c) in particles_conj {
             lex.add_word(r, s, Pos::ParticleConj, c);
@@ -360,6 +786,12 @@ impl Lexicon {
             ("わ", "わ", 105),
             ("よね", "よね", 85),
             ("かな", "かな", 90),
+            // Chat endings: 来るってさ, もういいってば, 何だっけ, 本当かしら, 行くぜ.
+            ("ってさ", "ってさ", 90),
+            ("ってば", "ってば", 90),
+            ("っけ", "っけ", 95),
+            ("かしら", "かしら", 95),
+            ("ぜ", "ぜ", 110),
         ];
         for &(r, s, c) in particles_final {
             lex.add_word(r, s, Pos::ParticleFinal, c);
@@ -371,6 +803,12 @@ impl Lexicon {
             ("ません", "ません", "ます", 55),
             ("ませんでした", "ませんでした", "ます", 60),
             ("ましょう", "ましょう", "ます", 60),
+            // たい follows a verb stem like ます, never a noun (液体 is not 駅+たい).
+            ("たい", "たい", "たい", 60),
+            ("たかった", "たかった", "たい", 65),
+            ("たくない", "たくない", "たい", 65),
+            ("たければ", "たければ", "たい", 66),
+            ("たくて", "たくて", "たい", 66),
         ];
         for &(r, s, l, c) in auxiliaries_masu {
             lex.add(r, s, l, Pos::AuxiliaryMasu, c);
@@ -387,18 +825,49 @@ impl Lexicon {
             ("ない", "ない", "ない", 60),
             ("なかった", "なかった", "ない", 65),
             ("なければ", "なければ", "ない", 65),
-            ("たい", "たい", "たい", 60),
-            ("たかった", "たかった", "たい", 65),
-            ("たくない", "たくない", "たい", 65),
             ("らしい", "らしい", "らしい", 70),
+            // The written negative after a verb stem: 行かず, 知らずに, 知らぬ, 得ざる.
+            ("ず", "ず", "ぬ", 70),
+            ("ずに", "ずに", "ぬ", 66),
+            ("ぬ", "ぬ", "ぬ", 85),
+            ("ざる", "ざる", "ぬ", 75),
             ("ようだ", "ようだ", "ようだ", 70),
             ("ようです", "ようです", "ようだ", 60),
+            // Attributive だ after a な-word: 保守的な面, 基本的な考え.
+            ("な", "な", "だ", 80),
+            // After a noun: 関係なく, 味方なのか, 学生なんです.
+            ("なく", "なく", "ない", 65),
+            ("なきゃ", "なきゃ", "ない", 65),
+            ("なくちゃ", "なくちゃ", "ない", 66),
+            ("なくて", "なくて", "ない", 66),
+            ("なの", "なの", "だ", 65),
+            ("なのか", "なのか", "だ", 65),
+            ("なのに", "なのに", "だ", 65),
+            ("なんだ", "なんだ", "だ", 68),
+            ("なんです", "なんです", "だ", 65),
+            // Spoken じゃ for では: 学生じゃない, そうじゃなくて, いいじゃん.
+            ("じゃない", "じゃない", "だ", 64),
+            ("じゃなかった", "じゃなかった", "だ", 66),
+            ("じゃなくて", "じゃなくて", "だ", 66),
+            ("じゃありません", "じゃありません", "だ", 62),
+            ("じゃん", "じゃん", "だ", 72),
             ("ような", "ような", "ようだ", 65),
             ("ように", "ように", "ようだ", 65),
             ("そうだ", "そうだ", "そうだ", 70),
             ("そうです", "そうです", "そうだ", 60),
+            ("そうな", "そうな", "そうだ", 68),
             ("ございます", "ございます", "ござる", 55),
             ("ございました", "ございました", "ござる", 60),
+            ("ございません", "ございません", "ござる", 58),
+            ("ございませんでした", "ございませんでした", "ござる", 62),
+            // ある right after a noun with が dropped (問題ありません), like ない above.
+            // Plain ある/あった cost more: they are short enough to split 食べ歩き.
+            ("ある", "ある", "ある", 160),
+            ("あった", "あった", "ある", 162),
+            ("あります", "あります", "ある", 56),
+            ("ありました", "ありました", "ある", 58),
+            ("ありません", "ありません", "ある", 52),
+            ("ありませんでした", "ありませんでした", "ある", 56),
         ];
         for &(r, s, l, c) in auxiliaries_copula {
             lex.add(r, s, l, Pos::AuxiliaryCopula, c);
@@ -452,24 +921,93 @@ impl Lexicon {
             ("しました", "しました", "する", 55),
             ("して", "して", "する", 55),
             ("しない", "しない", "する", 60),
+            ("しなかった", "しなかった", "する", 62),
+            ("せず", "せず", "する", 62),
+            ("せずに", "せずに", "する", 62),
             ("しません", "しません", "する", 60),
             ("すれば", "すれば", "する", 65),
             ("できる", "できる", "できる", 60),
             ("できます", "できます", "できる", 55),
             ("できた", "できた", "できる", 60),
             ("できない", "できない", "できる", 60),
-            ("られる", "られる", "られる", 65),
-            ("せる", "せる", "せる", 70),
-            ("させる", "させる", "させる", 70),
-            ("れる", "れる", "れる", 65),
+            ("できず", "できず", "できる", 64),
+            ("できずに", "できずに", "できる", 64),
             ("てる", "てる", "てる", 52),
             ("てた", "てた", "てる", 55),
             ("てない", "てない", "てる", 55),
             ("ちゃう", "ちゃう", "ちゃう", 58),
             ("ちゃった", "ちゃった", "ちゃう", 58),
+            ("ちゃって", "ちゃって", "ちゃう", 60),
+            ("ちゃいます", "ちゃいます", "ちゃう", 60),
+            ("ちゃいました", "ちゃいました", "ちゃう", 60),
+            // ては said as ちゃ: 食べちゃだめ, 見ちゃいけない; and 食べちゃえ, 見ちゃおう.
+            ("ちゃ", "ちゃ", "ちゃう", 64),
+            ("ちゃえ", "ちゃえ", "ちゃう", 64),
+            ("ちゃおう", "ちゃおう", "ちゃう", 62),
+            // ておく said as とく after an Ichidan stem: 着替え+とく, 食べ+といて.
+            ("とく", "とく", "おく", 62),
+            ("といた", "といた", "おく", 62),
+            ("といて", "といて", "おく", 62),
+            ("とこう", "とこう", "おく", 64),
+            ("とかない", "とかない", "おく", 66),
+            // ている with い dropped, right after a て-form: 言って+る, 読んで+た.
+            ("る", "る", "いる", 58),
+            ("た", "た", "いる", 60),
+            ("ない", "ない", "いる", 60),
+            ("なかった", "なかった", "いる", 62),
+            ("ます", "ます", "いる", 58),
+            ("ました", "ました", "いる", 60),
+            ("ません", "ません", "いる", 60),
+            ("しよう", "しよう", "する", 58),
+            ("しろ", "しろ", "する", 65),
         ];
         for &(r, s, l, c) in auxiliaries_te {
             lex.add(r, s, l, Pos::AuxiliaryTe, c);
+        }
+
+        // Passive and causative endings conjugate like Ichidan verbs: 取ら+れた,
+        // 食べ+られない, 勉強+された, 食べ+させて, 行か+される, 待た+せてしまった.
+        let aux_ichidan: &[(&str, &str, i32)] = &[
+            ("れ", "れる", 85),
+            ("られ", "られる", 85),
+            ("せ", "せる", 88),
+            ("させ", "させる", 88),
+            ("され", "される", 88),
+            ("させられ", "させられる", 86),
+        ];
+        // The て and そう forms cost extra: they collide with whole verbs ending in れ
+        // (疲れて is not 突か+れて, 分かれそう is not 沸か+れそう).
+        let aux_endings: &[(&str, i32)] = &[
+            ("る", 0),
+            ("た", 0),
+            ("て", 135),
+            ("ない", 3),
+            ("なかった", 5),
+            ("ます", 2),
+            ("ました", 3),
+            ("ません", 3),
+            ("ませんでした", 5),
+            ("れば", 6),
+            ("たら", 5),
+            ("ず", 6),
+            ("ずに", 6),
+            ("そう", 170),
+        ];
+        for &(stem, lemma, cost) in aux_ichidan {
+            for &(ending, extra) in aux_endings {
+                let form = format!("{}{}", stem, ending);
+                lex.add(&form, &form, lemma, Pos::AuxiliaryVoice, cost + extra);
+            }
+        }
+
+        // する's causative also starts sentences: させていただきます, させてください.
+        lex.add_verb("させ", "させ", VerbClass::Ichidan, 150);
+
+        // "Looks like" そう after a verb stem (降りそう, 落ちそうになった). Masu-class
+        // endings connect cheaply only after a verb stem, so adverbs and nouns don't
+        // grab them (発送に is not ハッ+そうに).
+        for &(r, c) in &[("そう", 150), ("そうに", 72), ("そうな", 72)] {
+            lex.add(r, r, "そうだ", Pos::AuxiliaryMasu, c);
         }
 
         let formal_nouns: &[(&str, &str, i32)] = &[
@@ -506,6 +1044,10 @@ impl Lexicon {
             ("おおきな", "大きな", 65),
             ("ちいさな", "小さな", 65),
             ("いろんな", "いろんな", 70),
+            ("このような", "このような", 60),
+            ("そのような", "そのような", 60),
+            ("あのような", "あのような", 65),
+            ("どのような", "どのような", 60),
             ("あらゆる", "あらゆる", 75),
             ("わが", "我が", 80),
         ];
@@ -584,6 +1126,7 @@ impl Lexicon {
             ("ばい", "倍", 50),
             ("わり", "割", 50),
             ("ど", "度", 50),
+            ("わ", "羽", 52),
         ];
         for &(r, s, c) in counters {
             lex.add_word(r, s, Pos::Counter, c);
@@ -595,17 +1138,19 @@ impl Lexicon {
             ("やじるし", "↑", 50),
             ("やじるし", "↓", 50),
             ("やじるし", "⇒", 52),
-            ("まる", "○", 55),
-            ("まる", "◎", 58),
-            ("まる", "●", 60),
-            ("ばつ", "×", 52),
-            ("さんかく", "△", 55),
-            ("ほし", "☆", 55),
-            ("ほし", "★", 58),
+            // Symbols named by a common word rank after the word (丸, 罰, 星, 米, 郵便);
+            // arrows and ♪ have no such word and stay first.
+            ("まる", "○", 240),
+            ("まる", "◎", 243),
+            ("まる", "●", 245),
+            ("ばつ", "×", 240),
+            ("さんかく", "△", 240),
+            ("ほし", "☆", 240),
+            ("ほし", "★", 243),
             ("おんぷ", "♪", 52),
-            ("こめ", "※", 55),
-            ("ゆうびん", "〒", 52),
-            ("から", "〜", 75),
+            ("こめ", "※", 240),
+            ("ゆうびん", "〒", 240),
+            ("から", "〜", 240),
         ];
         for &(r, s, c) in symbols {
             lex.add_word(r, s, Pos::Noun, c);
@@ -673,6 +1218,8 @@ impl Lexicon {
             ("やはり", "やはり", 65),
             ("やっぱり", "やっぱり", 65),
             ("たぶん", "たぶん", 65),
+            // The filler "somehow, kind of": なんか最近寒い.
+            ("なんか", "なんか", 50),
             ("おそらく", "おそらく", 65),
             ("だいたい", "だいたい", 65),
             ("ほとんど", "ほとんど", 65),
@@ -689,9 +1236,24 @@ impl Lexicon {
             ("いろいろ", "いろいろ", 65),
             ("それぞれ", "それぞれ", 65),
             ("いっしょに", "一緒に", 60),
+            // Set phrases built on old adjective forms.
+            ("おそかれはやかれ", "遅かれ早かれ", 60),
+            ("おおかれすくなかれ", "多かれ少なかれ", 60),
+            ("とおからず", "遠からず", 70),
+            ("すくなからず", "少なからず", 70),
         ];
         for &(r, s, c) in adverbs {
             lex.add_word(r, s, Pos::Adverb, c);
+        }
+        // わからない said as わかんない, つまらない as つまんない.
+        for &(r, s, l, c) in &[
+            ("わかんない", "わかんない", "わかる", 62),
+            ("わかんない", "分かんない", "分かる", 68),
+            ("わかんなかった", "わかんなかった", "わかる", 66),
+            ("わかんなかった", "分かんなかった", "分かる", 72),
+            ("つまんない", "つまんない", "つまらない", 66),
+        ] {
+            lex.add(r, s, l, Pos::Adjective, c);
         }
 
         let conjunctions: &[(&str, &str, i32)] = &[
@@ -717,6 +1279,8 @@ impl Lexicon {
             ("はじめまして", "初めまして", 40),
             ("さようなら", "さようなら", 42),
             ("いただきます", "いただきます", 40),
+            ("いってきます", "行ってきます", 40),
+            ("いってらっしゃい", "行ってらっしゃい", 40),
             ("ごちそうさまでした", "ご馳走様でした", 40),
             ("そして", "そして", 60),
             ("しかし", "しかし", 60),
@@ -772,6 +1336,39 @@ impl Lexicon {
             ("がい", "外", 75),
             ("じょう", "上", 75),
             ("め", "目", 75),
+            // "nearly" after an amount or place: 3万円近く, 駅近く.
+            ("ちかく", "近く", 120),
+            // 一年半, 二時間半.
+            ("はん", "半", 90),
+            // Shops: パン屋, 本屋.
+            ("や", "屋", 95),
+            // One-kanji endings that build words no dictionary lists in full: 浪費家,
+            // ベルベル語, 消防士, 警報機, 出身地, テニス部, 反抗期, 生活費.
+            ("か", "家", 95),
+            ("ご", "語", 90),
+            ("し", "士", 105),
+            ("し", "師", 108),
+            ("し", "史", 108),
+            ("し", "市", 105),
+            ("し", "視", 115),
+            ("し", "紙", 115),
+            ("し", "誌", 115),
+            ("き", "機", 100),
+            ("き", "器", 105),
+            ("き", "期", 108),
+            ("ち", "地", 105),
+            ("ば", "場", 110),
+            ("ぶ", "部", 100),
+            ("は", "派", 108),
+            ("が", "画", 108),
+            ("い", "医", 110),
+            ("ひ", "費", 108),
+            ("く", "区", 108),
+            ("じ", "児", 112),
+            ("か", "下", 110),
+            ("か", "課", 112),
+            ("か", "科", 115),
+            ("に", "似", 115),
         ];
         for &(r, s, c) in suffixes {
             lex.add_word(r, s, Pos::Suffix, c);
@@ -915,6 +1512,50 @@ impl Lexicon {
             ("なみだ", "涙", 65),
             ("あせ", "汗", 65),
             ("ち", "血", 70),
+            // One-kana nouns cost more than the words they could split (歯が痛い, 胃が痛い).
+            ("は", "歯", 80),
+            ("い", "胃", 85),
+            ("け", "毛", 90),
+            ("じ", "字", 80),
+            ("ひ", "火", 85),
+            ("は", "葉", 95),
+            ("み", "実", 100),
+            ("み", "身", 100),
+            ("ま", "間", 100),
+            ("と", "戸", 105),
+            // More that sentences need (雨の日, あの子, 死を, 名は, 差が, 巣に).
+            ("ひ", "日", 75),
+            ("こ", "子", 90),
+            ("し", "死", 95),
+            ("し", "詩", 100),
+            ("し", "市", 110),
+            ("な", "名", 100),
+            ("ば", "場", 100),
+            ("ち", "地", 105),
+            ("さ", "差", 100),
+            ("い", "意", 110),
+            ("す", "巣", 105),
+            ("ね", "根", 105),
+            ("か", "蚊", 105),
+            ("か", "可", 115),
+            ("び", "美", 110),
+            ("お", "尾", 110),
+            ("や", "矢", 110),
+            ("く", "苦", 115),
+            ("く", "句", 112),
+            ("め", "芽", 110),
+            ("よ", "世", 105),
+            ("ほ", "帆", 115),
+            ("ま", "魔", 115),
+            ("の", "野", 118),
+            ("わ", "輪", 110),
+            ("わ", "和", 115),
+            ("に", "荷", 110),
+            ("は", "刃", 110),
+            ("ず", "図", 105),
+            ("ぐ", "具", 110),
+            ("ご", "碁", 115),
+            ("り", "利", 115),
             ("ふく", "服", 60),
             ("くつ", "靴", 60),
             ("ぼうし", "帽子", 65),
@@ -1256,8 +1897,8 @@ impl Lexicon {
             ("おも", "思", VerbClass::GodanU, 50),
             ("い", "言", VerbClass::GodanU, 50),
             ("か", "買", VerbClass::GodanU, 52),
-            ("あ", "会", VerbClass::GodanU, 58),
-            ("あ", "合", VerbClass::GodanU, 55),
+            ("あ", "会", VerbClass::GodanU, 55),
+            ("あ", "合", VerbClass::GodanU, 57),
             ("あ", "遭", VerbClass::GodanU, 80),
             ("つか", "使", VerbClass::GodanU, 52),
             ("わら", "笑", VerbClass::GodanU, 65),
@@ -1358,6 +1999,7 @@ impl Lexicon {
             ("つづ", "続", VerbClass::GodanKu, 58),
             ("きづ", "気づ", VerbClass::GodanKu, 60),
             ("つ", "つ", VerbClass::GodanKu, 60),
+            ("つ", "着", VerbClass::GodanKu, 63),
             ("い", "行", VerbClass::GodanIku, 54),
             ("い", "い", VerbClass::GodanIku, 54),
             ("およ", "泳", VerbClass::GodanGu, 65),
@@ -1534,6 +2176,10 @@ impl Lexicon {
         lex.add("きた", "来た", "来る", Pos::VerbRentai, 58);
         lex.add("こ", "来", "来る", Pos::VerbMizen, 60);
         lex.add("くれ", "来れ", "来る", Pos::VerbKatei, 62);
+        lex.add("きたら", "来たら", "来る", Pos::VerbKatei, 60);
+        lex.add("くれば", "来れば", "来る", Pos::VerbKatei, 62);
+        lex.add("こよう", "来よう", "来る", Pos::VerbRentai, 70);
+        lex.add("こい", "来い", "来る", Pos::VerbRentai, 75);
         lex.add("やって", "やって", "やる", Pos::VerbTeForm, 55);
         lex.add("やった", "やった", "やる", Pos::VerbRentai, 55);
         lex.add("やる", "やる", "やる", Pos::VerbRentai, 55);
@@ -1563,8 +2209,8 @@ impl Lexicon {
             ("せま", "狭", 62),
             ("ふか", "深", 60),
             ("あさ", "浅", 65),
+            ("あつ", "暑", 57),
             ("あつ", "熱", 58),
-            ("あつ", "暑", 58),
             ("さむ", "寒", 58),
             ("つめ", "冷た", 60),
             ("あたたか", "温か", 58),
@@ -1607,6 +2253,8 @@ impl Lexicon {
         for &(sr, ss, cost) in adjectives {
             lex.add_adj(sr, ss, cost);
         }
+        // ない as an adjective ("there isn't"), so it follows が: 問題がないか.
+        lex.add_adj("な", "な", 62);
         lex.add("いい", "いい", "いい", Pos::Adjective, 45);
         lex.add("いい", "良い", "良い", Pos::Adjective, 52);
 
@@ -1673,91 +2321,183 @@ impl Lexicon {
             lex.add_word(r, s, Pos::Punctuation, 30);
         }
 
-        let ext_tsv = include_str!("../data/dictionary.tsv");
-        for line in ext_tsv.lines() {
-            let mut parts = line.split('\t');
-            let (Some(r), Some(s), Some(code), Some(cost_s)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            let Ok(cost) = cost_s.parse::<i32>() else {
-                continue;
-            };
-            let pos = match code {
-                "N" => Pos::Noun,
-                "S" => Pos::NounSahen,
-                "A" => Pos::NounNa,
-                "P" => Pos::ProperNoun,
-                "R" => Pos::Pronoun,
-                "T" => Pos::TemporalNoun,
-                "F" => Pos::FormalNoun,
-                "C" => Pos::Counter,
-                "X" => Pos::Suffix,
-                "Q" => Pos::Prefix,
-                "D" => Pos::Adverb,
-                "E" => Pos::Determiner,
-                "J" => Pos::Conjunction,
-                "I" => Pos::Adjective,
-                "K" => Pos::AdjectiveKu,
-                "V" => Pos::VerbRentai,
-                "Y" => Pos::VerbRenyokei,
-                _ => Pos::Noun,
-            };
-            lex.add_word(r, s, pos, cost);
-            if code == "I" && r.ends_with('い') && s.ends_with('い') && r.chars().count() >= 3 {
-                let sr = &r[..r.len() - 'い'.len_utf8()];
-                let ss = &s[..s.len() - 'い'.len_utf8()];
-                lex.add_adj(sr, ss, cost);
-            } else if code == "V" && r.chars().count() >= 3 && s.chars().count() >= 2 {
-                if let (Some(rc), Some(sc)) = (r.chars().last(), s.chars().last()) {
-                    if rc == sc {
-                        let vc = match rc {
-                            'う' => Some(VerbClass::GodanU),
-                            'く' => Some(VerbClass::GodanKu),
-                            'ぐ' => Some(VerbClass::GodanGu),
-                            'す' => Some(VerbClass::GodanSu),
-                            'つ' => Some(VerbClass::GodanTsu),
-                            'ぬ' => Some(VerbClass::GodanNu),
-                            'ぶ' => Some(VerbClass::GodanBu),
-                            'む' => Some(VerbClass::GodanMu),
-                            'る' => {
-                                let prev_s = s.chars().rev().nth(1).unwrap_or(' ');
-                                if matches!(
-                                    prev_s,
-                                    'え' | 'け'
-                                        | 'げ'
-                                        | 'せ'
-                                        | 'ぜ'
-                                        | 'て'
-                                        | 'で'
-                                        | 'ね'
-                                        | 'へ'
-                                        | 'べ'
-                                        | 'め'
-                                        | 'れ'
-                                ) {
-                                    Some(VerbClass::Ichidan)
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        };
-                        if let Some(vc) = vc {
-                            let sr = &r[..r.len() - rc.len_utf8()];
-                            let ss = &s[..s.len() - sc.len_utf8()];
-                            lex.add_verb(sr, ss, vc, cost);
-                        }
+        // Hand-picked words load before the bulk dictionary: when both list the same
+        // word with the same part of speech, the entry loaded first (and its cost) is kept.
+        lex.load_tsv(include_str!("../data/internet_slang.tsv"));
+        lex.load_tsv(include_str!("../data/tech_terms.tsv"));
+        lex.load_tsv(include_str!("../data/dictionary.tsv"));
+        lex.add_adjective_derivatives();
+        lex.add_na_adjective_forms();
+
+        // Fold the word and band corrections into the costs, so the lattice and the
+        // candidate lists both rank by them.
+        let learned = learned
+            .join()
+            .unwrap_or_else(|_| crate::learned::LearnedCosts::global());
+        for list in lex.by_reading.values_mut() {
+            for e in list.iter_mut() {
+                e.band = cost_band(e.cost);
+                e.cost += learned.band(e.pos, e.band);
+            }
+        }
+        for (reading, corrections) in learned.words() {
+            if let Some(list) = lex.by_reading.get_mut(reading) {
+                for e in list.iter_mut() {
+                    if let Some(c) = corrections
+                        .iter()
+                        .find(|(s, p, _)| *s == e.surface && *p == e.pos)
+                    {
+                        e.cost += c.2;
                     }
                 }
             }
         }
-
         for list in lex.by_reading.values_mut() {
             list.sort_by_key(|e| e.cost);
         }
 
         lex
     }
+}
+
+/// Whether a verb with a two-kana reading (吸う, 去る, 酔う) gets its forms from the
+/// dictionary, filling gaps around the ones listed in `Lexicon::build`. Kana
+/// spellings and rare readings (切る read ぎる, 行く read ゆく) are left out: their
+/// short forms would only split other words.
+fn short_verb_conjugates(reading: &str, surface: &str, cost: i32) -> bool {
+    const RARE: &[(&str, &str)] = &[
+        ("ぎる", "切る"),
+        ("だつ", "立つ"),
+        ("つく", "吐く"),
+        ("ぶつ", "打つ"),
+        ("ぶる", "振る"),
+        ("ばる", "張る"),
+        ("ばる", "貼る"),
+        ("なる", "為る"),
+        ("なる", "生る"),
+        ("やる", "破る"),
+        ("やる", "演る"),
+        ("やる", "殺る"),
+        ("ゆく", "行く"),
+        ("いく", "往く"),
+        ("いく", "逝く"),
+        ("やく", "焚く"),
+        ("あく", "明く"),
+        ("える", "獲る"),
+        ("とる", "獲る"),
+        ("もる", "守る"),
+        ("うる", "得る"),
+        ("こう", "買う"),
+        ("ゆう", "言う"),
+        ("ゆう", "云う"),
+        ("はず", "恥づ"),
+        ("はづ", "恥づ"),
+        ("ずく", "づく"),
+        ("きす", "帰す"),
+        ("かる", "借る"),
+        ("おく", "於く"),
+        ("しく", "如く"),
+        ("おる", "居る"),
+        ("する", "擦る"),
+        ("たつ", "勃つ"),
+    ];
+    // Everyday verbs the dictionary ranks rarer than the cut-off below.
+    const COMMON: &[(&str, &str)] = &[
+        ("すむ", "澄む"),
+        ("すく", "好く"),
+        ("てる", "照る"),
+        ("こる", "凝る"),
+        ("はぐ", "剥ぐ"),
+        ("めす", "召す"),
+    ];
+    reading.chars().count() == 2
+        && (cost <= 240 || COMMON.contains(&(reading, surface)))
+        && surface
+            .chars()
+            .next()
+            .is_some_and(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        && !RARE.contains(&(reading, surface))
+}
+
+fn verb_class(reading: &str, surface: &str) -> Option<VerbClass> {
+    if reading.ends_with('る') {
+        ru_verb_class(reading, surface)
+    } else {
+        godan_class(reading, surface)
+    }
+}
+
+/// Godan class of a verb, from its last kana (る counts as Godan here: 焦る).
+fn godan_class(reading: &str, surface: &str) -> Option<VerbClass> {
+    let last = reading.chars().last()?;
+    if surface.chars().last()? != last {
+        return None;
+    }
+    Some(match last {
+        'う' => VerbClass::GodanU,
+        'く' => VerbClass::GodanKu,
+        'ぐ' => VerbClass::GodanGu,
+        'す' => VerbClass::GodanSu,
+        'つ' => VerbClass::GodanTsu,
+        'ぬ' => VerbClass::GodanNu,
+        'ぶ' => VerbClass::GodanBu,
+        'む' => VerbClass::GodanMu,
+        'る' => VerbClass::GodanRu,
+        _ => return None,
+    })
+}
+
+/// Class of a る verb when its spelling settles it:
+/// - え-row kana before る: Ichidan (食べる)
+/// - い-row kana after a kanji: Ichidan (起きる, 信じる), except 混じる/交じる
+/// - あ/う/お-row sound before る: Godan (怒る, 祈る, 上がる); Ichidan stems never end there
+///
+/// None for する/来る/得る verbs and for spellings that fit both classes: kanji right
+/// before an え/い-row reading (帰る/変える, 切る/着る) or kana-only stems (はしる).
+fn ru_verb_class(reading: &str, surface: &str) -> Option<VerbClass> {
+    if surface.chars().last()? != 'る' {
+        return None;
+    }
+    if ["する", "ずる", "くる", "来る", "得る"]
+        .iter()
+        .any(|end| surface.ends_with(end))
+    {
+        return None;
+    }
+    let mut before = surface.chars().rev().skip(1);
+    let okurigana = before.next()?;
+    let vowel = if is_hiragana_char(okurigana) {
+        kana_vowel(okurigana)?
+    } else {
+        match kana_vowel(reading.chars().rev().nth(1)?)? {
+            'e' | 'i' => return None,
+            v => v,
+        }
+    };
+    Some(match vowel {
+        'e' => VerbClass::Ichidan,
+        'i' if surface.ends_with("混じる") || surface.ends_with("交じる") => {
+            VerbClass::GodanRu
+        }
+        'i' if before.next().is_some_and(is_kanji) => VerbClass::Ichidan,
+        'i' => return None,
+        _ => VerbClass::GodanRu,
+    })
+}
+
+pub(crate) fn kana_vowel(c: char) -> Option<char> {
+    const ROWS: [(char, &str); 5] = [
+        ('a', "あかさたなはまやらわがざだばぱぁゃゎ"),
+        ('i', "いきしちにひみりぎじぢびぴぃ"),
+        ('u', "うくすつぬふむゆるぐずづぶぷぅゅ"),
+        ('e', "えけせてねへめれげぜでべぺぇ"),
+        ('o', "おこそとのほもよろをごぞどぼぽぉょ"),
+    ];
+    ROWS.iter()
+        .find(|(_, kana)| kana.contains(c))
+        .map(|&(v, _)| v)
+}
+
+fn is_kanji(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '々')
 }

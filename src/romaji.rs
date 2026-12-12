@@ -448,8 +448,42 @@ fn is_consonant_for_sokuon(ch: char) -> bool {
     )
 }
 
+/// Turns w typed as laughter ("www", like "lol") into full-width ｗ, so it doesn't
+/// become っ the way a doubled consonant does. Three or more w count as laughter;
+/// two count once nothing can follow them (end of final input, or before a
+/// non-letter). A run followed by a vowel or y is ordinary romaji: "wwa" is っわ.
+fn laughter_ws(input: &str, input_is_final: bool) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if !matches!(chars[i], 'w' | 'W') {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let run_end = (i..chars.len())
+            .find(|&j| !matches!(chars[j], 'w' | 'W'))
+            .unwrap_or(chars.len());
+        let run_len = run_end - i;
+        let laughter = match chars.get(run_end) {
+            Some(next) if next.is_ascii_alphabetic() => {
+                run_len >= 3
+                    && !matches!(next.to_ascii_lowercase(), 'a' | 'i' | 'u' | 'e' | 'o' | 'y')
+            }
+            Some(_) => run_len >= 2,
+            None => run_len >= 3 || (run_len == 2 && input_is_final),
+        };
+        for &c in &chars[i..run_end] {
+            out.push(if laughter { 'ｗ' } else { c });
+        }
+        i = run_end;
+    }
+    out
+}
+
 pub fn romaji_to_hiragana_stream(input: &str, flush_trailing_n: bool) -> RomajiOutput {
-    let preprocessed = preprocess_embedded_terms(input);
+    let preprocessed = laughter_ws(&preprocess_embedded_terms(input), flush_trailing_n);
     let mut converted = String::with_capacity(preprocessed.len() * 3);
     let mut buf = String::new();
 
@@ -591,7 +625,24 @@ const NASAL_VOWEL_REPAIRS: &[(&str, &str)] = &[
     ("んよ", "んにょ"),
 ];
 
-pub fn expand_reading_variants(hira: &str) -> Vec<(String, i32)> {
+/// True when the romaji spells ん as "nn" (nn before a consonant or at the end:
+/// "annte", "kenn"). Such a typist means ん + vowel by "nna", so "bannann" is
+/// ばんあん, not a typo for ばんなん. "y" doesn't count: "shinnyuu" may be しんにゅう.
+pub fn spells_n_as_nn(raw_romaji: &str) -> bool {
+    let lower = raw_romaji.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    bytes.windows(2).enumerate().any(|(i, pair)| {
+        pair == b"nn"
+            && match bytes.get(i + 2) {
+                None => true,
+                Some(next) => next.is_ascii_alphabetic() && !b"aiueoy".contains(next),
+            }
+    })
+}
+
+/// Readings to try besides `hira`, with their penalty: common typos, and ん+vowel
+/// read as ん+な-row ("minna" → みんあ → みんな) unless `nasal_repairs` is off.
+pub fn expand_reading_variants(hira: &str, nasal_repairs: bool) -> Vec<(String, i32)> {
     let mut variants = Vec::new();
     variants.push((hira.to_string(), 0));
 
@@ -607,6 +658,9 @@ pub fn expand_reading_variants(hira: &str) -> Vec<(String, i32)> {
         variants.push((repaired.clone(), applied_cost));
     }
 
+    if !nasal_repairs {
+        return variants;
+    }
     let mut nasal_repaired = repaired;
     let mut nasal_cost = applied_cost;
     for &(bad, good) in NASAL_VOWEL_REPAIRS {

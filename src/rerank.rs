@@ -18,9 +18,12 @@ pub struct TokenSpan {
     pub surface: String,
     pub lemma: String,
     pub pos: Pos,
+    /// The word's dictionary cost band (see [`crate::lexicon::cost_band`]).
+    pub band: u8,
+    /// What this token added to the path cost; shown by `jime explain`.
+    pub step_cost: i32,
 }
 
-/// How many of the best sentence candidates are sent to the external scorer.
 pub const EXTERNAL_SCORER_TOP_N: usize = 5;
 
 pub struct SentenceReranker {
@@ -44,7 +47,6 @@ impl SentenceReranker {
         Self { socket_path }
     }
 
-    /// Rule-based scoring only; never contacts an external scorer.
     pub fn rules_only() -> Self {
         Self { socket_path: None }
     }
@@ -62,7 +64,15 @@ impl SentenceReranker {
                 score += 650;
             }
 
-            if tokens[i].pos == Pos::VerbTeForm && i + 1 < tokens.len() {
+            // Any て-form (書いて, して, 取られて), so 想定+して+います isn't outscored
+            // by a rarer verb's て-form (呈して+います).
+            let te_form = tokens[i].pos == Pos::VerbTeForm
+                || (matches!(
+                    tokens[i].pos,
+                    Pos::AuxiliaryTe | Pos::AuxiliaryVoice | Pos::ParticleConj
+                ) && tokens[i].surface.ends_with(['て', 'で'])
+                    && tokens[i].surface != "って");
+            if te_form && i + 1 < tokens.len() {
                 let next_s = tokens[i + 1].surface.as_str();
                 if next_s.starts_with('行')
                     || next_s.starts_with('見')

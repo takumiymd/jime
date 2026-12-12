@@ -17,7 +17,7 @@ These tables are JIME's regression suite: the cases it was built to handle. JIME
 
 - **Mozc results** were recorded by hand in fcitx5-mozc 3.34.6239.2 and are stored as fixed strings in [`src/benchmark.rs`](src/benchmark.rs). The benchmark command re-runs only the JIME side.
 - **Inputs are typed the same way in both engines.** Some type the particle は as `wa` (for example `niwaniwa…`), which JIME reads as は and Mozc reads literally as わ.
-- **Timing:** about 1.5–4 ms per sentence on an AMD Ryzen AI 9 HX 370, depending on the power profile, after a one-time ~80 ms dictionary load.
+- **Timing:** about 0.3–0.8 ms per sentence on an AMD Ryzen AI 9 HX 370 on its balanced power profile (more on a power-saving one), after a one-time dictionary load of about 0.25 s.
 
 Run the JIME side, with per-case timings for your machine:
 
@@ -77,6 +77,21 @@ A few everyday sentences outside the suite that JIME converts correctly:
 
 JIME still gets some everyday sentences wrong; see [Known Limitations](#known-limitations).
 
+### 4. General accuracy
+
+The target cases above show coverage, not general accuracy. For that, JIME is scored on
+1,000 held-out Japanese sentences from [Tatoeba](https://tatoeba.org) that no rule or
+learned correction was tuned on (`eval/tatoeba_test.tsv`):
+
+| Measure | Result |
+| :--- | :--- |
+| Sentences with every word right | **90.6%** |
+| Sentences character-for-character identical | 65.7% |
+
+"Every word right" also counts a valid spelling other than the original's (何時頃 for
+何時ごろ, 致します for いたします). See [`eval/README.md`](eval/README.md) for how the sets are
+made and scored.
+
 ---
 
 ## Architecture
@@ -93,7 +108,10 @@ JIME is structured as a zero-GC Rust library (`libjime.a` / `libjime.so`), a sta
 3. **Skip-Bigram Particle-Collocation Lattice ([`src/converter.rs`](src/converter.rs), [`src/collocation.rs`](src/collocation.rs), [`src/grammar.rs`](src/grammar.rs))**:
    - Dynamic programming beam states carry `(last_content_noun, last_case_particle)` across particles and adverbs, scoring long-range `(Noun, Particle, Predicate)` collocations (`雨 + が + 降る`, `橋 + を + 端 + から + 歩く`, `写真 + を + 撮る`, `薬 + が + 効く`, `計画 + を + 立てる`, `家 + を + 建てる`).
    - Enforces standard Japanese orthography for subsidiary verbs after `-te` forms (`持っていった`, `やってみた`), idioms such as `うまくいきません`, and formal nouns (`こと`, `ため`, `ほう`, `うち`).
-4. **Contextual Sentence Reranker ([`src/rerank.rs`](src/rerank.rs))**:
+4. **Learned Cost Corrections ([`src/learned.rs`](src/learned.rs), [`src/train.rs`](src/train.rs), [`data/learned_costs.tsv`](data/learned_costs.tsv))**:
+   - On top of the hand-written costs, JIME applies corrections learned from about 230,000 example sentences: per word, per word pair, per `(Noun, Particle, Predicate)` triple, including ones with the particle dropped, as in chat (`写真撮った`), and per pair of content words a few words apart (`ピクルス` … `瓶`). Corrections per part of speech and word-frequency band, and per pair of parts of speech, adjust the hand-written tables themselves.
+   - `jime train` relearns them with an averaged structured perceptron: it converts each example and makes the right path cheaper and the best wrong one dearer, until the right one wins by a clear margin. Conversions listed in [`eval/anchors.tsv`](eval/anchors.tsv) are guaranteed to stay right. See [`eval/README.md`](eval/README.md).
+5. **Contextual Sentence Reranker ([`src/rerank.rs`](src/rerank.rs))**:
    - Rescores complete sentence candidates with hand-written rules that look across clauses (for example, penalizing `恥` next to `橋`, or `触る` together with `雨`).
    - Optionally adds a score from an external scorer process you run yourself, such as a local language model, over a Unix socket: `$JIME_NEURAL_SOCKET`, or `$XDG_RUNTIME_DIR/jime-neural.sock` if it exists. For the best 5 sentence candidates, JIME writes the sentence as a UTF-8 line, reads back an integer (lower is better) until the scorer closes the connection, and waits at most 15 ms per step. No scorer ships with JIME.
 
@@ -116,7 +134,7 @@ JIME is structured as a zero-GC Rust library (`libjime.a` / `libjime.so`), a sta
 | `1`–`9` | Select candidate by number in active page |
 | `Henkan` | Same as `Space` |
 | `Muhenkan` | Same as `Ctrl+K` (Full-width Katakana) |
-| `Enter` | Commit current text and record preference in user learning history |
+| `Enter` | Commit current text; a candidate you picked over the first suggestion is remembered |
 | `Backspace` | Revert conversion back to composing Hiragana, or delete 1 kana character |
 | `Escape` | Revert conversion back to composing Hiragana, or cancel the whole input |
 
@@ -182,6 +200,9 @@ jime katakana --half konpyuuta
 jime hiragana カレーライス
 jime repl
 jime benchmark
+jime eval --failures eval/tatoeba_dev.tsv   # score against input/expected pairs
+jime explain kishanokisha                   # show how the best paths were scored
+jime dict lookup kisha                      # the built-in words for a reading
 jime dict add yamadatakumi TakumiYamada proper
 jime dict list
 jime daemon
@@ -192,7 +213,7 @@ jime doctor
 
 ## Data & Privacy
 
-- Learning history: `~/.local/share/jime/history.json`, readable only by you. It records the conversions you commit, so you can delete it at any time to reset learning.
+- Learning history: `~/.local/share/jime/history.json`, readable only by you. It records what you chose yourself: a candidate other than the first suggestion, a segment you resized, or a forced kana or romaji form. Text you commit as suggested is not recorded. What you picked comes first the next time the same segment is converted; once you have picked two spellings for one reading (`橋を` and `箸を`), the words around it decide between them. Delete the file at any time to reset learning. A file written by JIME 0.1.0 also holds that version's counts of every committed segment; they stay in the file but are no longer used, because they made everyday words cheap enough to split other words (`今日会` for `教会`).
 - Custom words (`jime dict add`): `~/.config/jime/dictionary.toml`. A running fcitx5 picks up changes on the next conversion.
 - All apps share one learning history, so what you teach JIME in one app applies everywhere.
 
@@ -200,9 +221,9 @@ jime doctor
 
 ## Known Limitations
 
-JIME 0.1 is a young engine. Things to know before switching from Mozc:
+JIME is still a young engine. Things to know before switching from Mozc:
 
-- **Accuracy outside the target cases.** JIME still makes mistakes on everyday sentences that an established engine like Mozc handles (for example どのくらい → 度のくらい). Please [open an issue](https://github.com/takumiymd/jime/issues) with the romaji you typed and the result you expected.
+- **Accuracy outside the target cases.** About one sentence in ten still has a wrong word (see [General accuracy](#4-general-accuracy)). Most of them are homophones that only the meaning can settle (紙 or 髪, 保健 or 保険) and rare words. Please [open an issue](https://github.com/takumiymd/jime/issues) with the romaji you typed and the result you expected.
 - **Single kana converts to katakana first, by design.** Press `Space` again for hiragana, or pick a kanji by number.
 - **No prediction or suggestions** while you type.
 - **No cursor movement inside the composing text.** `Left`/`Right` move between segments after conversion.
@@ -216,4 +237,4 @@ JIME 0.1 is a young engine. Things to know before switching from Mozc:
 
 JIME's source code is MIT © [Takumi Yamada](https://github.com/takumiymd).
 
-The dictionary in `data/dictionary.tsv` is derived from [Mozc](https://github.com/google/mozc)'s open-source dictionary (BSD-3-Clause, Google) and IPAdic (NAIST / ICOT terms), with some public-domain data. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+The dictionary in `data/dictionary.tsv` is derived from [Mozc](https://github.com/google/mozc)'s open-source dictionary (BSD-3-Clause, Google) and IPAdic (NAIST / ICOT terms), with some public-domain data. The corrections in `data/learned_costs.tsv` and the sentences in `eval/tatoeba_*.tsv` come from [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

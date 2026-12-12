@@ -1,4 +1,4 @@
-use jime::benchmark::run_benchmarks;
+use jime::benchmark::{parse_eval_cases, run_benchmarks, run_eval};
 use jime::converter::Converter;
 use jime::daemon::{default_socket_path, run_daemon, DaemonResponse, DaemonSegment};
 use jime::history::UserHistory;
@@ -27,6 +27,9 @@ fn main() {
         "benchmark" | "bench" => {
             run_benchmarks(true);
         }
+        "eval" => cmd_eval(&args[1..]),
+        "explain" => cmd_explain(&args[1..]),
+        "train" => cmd_train(&args[1..]),
         "repl" => cmd_repl(),
         "dict" => cmd_dict(&args[1..]),
         "daemon" => {
@@ -56,9 +59,17 @@ fn print_usage() {
     println!("  jime hiragana <input>                    Convert input to Hiragana");
     println!("  jime repl                                Interactive conversion shell");
     println!("  jime benchmark                           Run accuracy and latency benchmark suite");
-    println!("  jime dict list                           List custom user dictionary words");
+    println!("  jime eval [--failures|--tsv] <file>...   Score conversion against reading/expected pairs");
+    println!(
+        "  jime explain [--target <text>] <input>   Show how the best sentence paths were scored"
+    );
+    println!(
+        "  jime train <train.tsv> [--dev <dev.tsv>] Learn data/learned_costs.tsv from examples"
+    );
+    println!("  jime dict list                          List custom user dictionary words");
     println!("  jime dict add <reading> <surface> [pos]  Add word to custom dictionary");
     println!("  jime dict remove <reading> <surface>     Remove word from custom dictionary");
+    println!("  jime dict lookup <reading>               Show the built-in words for a reading");
     println!("  jime daemon [socket]                     Start UNIX socket conversion daemon");
     println!("  jime doctor                              Diagnose Linux / Wayland / Fcitx5 setup");
 }
@@ -143,6 +154,305 @@ fn cmd_convert(args: &[String]) {
     }
 }
 
+fn cmd_eval(args: &[String]) {
+    let mut show_failures = false;
+    let mut tsv = false;
+    let mut diagnose = false;
+    let mut files = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--failures" | "-f" => show_failures = true,
+            "--tsv" => tsv = true,
+            "--diagnose" => diagnose = true,
+            _ => files.push(a.as_str()),
+        }
+    }
+    if files.is_empty() {
+        eprintln!("Usage: jime eval [--failures | --tsv | --diagnose] <file.tsv>...");
+        eprintln!("Each line: <kana or romaji><TAB><expected text>; # starts a comment.");
+        eprintln!("--tsv prints input, expected and actual for every case (summary on stderr).");
+        eprintln!("--diagnose sorts each miss: the words can't spell it, the search dropped it,");
+        eprintln!("or it scored below the output (with the cost gap).");
+        std::process::exit(2);
+    }
+    for path in files {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("{}: {}", path, e);
+                std::process::exit(1);
+            }
+        };
+        let cases = parse_eval_cases(&text);
+        let summary = run_eval(&cases);
+        if diagnose {
+            let misses = jime::benchmark::diagnose(&summary.results);
+            let mut counts = [0usize; 3];
+            for (i, miss, margin) in &misses {
+                let r = &summary.results[*i];
+                counts[*miss as usize] += 1;
+                println!(
+                    "{:?}\t{}\t{}\t{}\t{}",
+                    miss, margin, r.input, r.expected, r.actual
+                );
+            }
+            eprintln!(
+                "{}: {} wrong: {} unreachable, {} search misses, {} scored below the output",
+                path,
+                misses.len(),
+                counts[0],
+                counts[1],
+                counts[2]
+            );
+            continue;
+        }
+        if tsv {
+            for r in &summary.results {
+                println!("{}\t{}\t{}", r.input, r.expected, r.actual);
+            }
+        } else if show_failures {
+            for r in summary.results.iter().filter(|r| r.distance > 0) {
+                println!("- {}", r.input);
+                println!("  expected: {}", r.expected);
+                println!("  actual  : {}", r.actual);
+            }
+        }
+        let line = format!(
+            "{}: {}/{} exact ({:.1}%), char accuracy {:.2}%, avg {} us",
+            path,
+            summary.exact,
+            summary.results.len(),
+            summary.sentence_accuracy() * 100.0,
+            summary.char_accuracy() * 100.0,
+            summary.total_us / (summary.results.len() as u128).max(1)
+        );
+        if tsv {
+            eprintln!("{}", line);
+        } else {
+            println!("{}", line);
+        }
+    }
+}
+
+fn cmd_train(args: &[String]) {
+    let usage = "Usage: jime train <train.tsv> [--dev <dev.tsv>] [--anchors <anchors.tsv>] \
+                 [--anchor-weight N] [--epochs N] [--margin N] [--step N] [--min N] \
+                 [--max N] [--support N] [--kinds wpcqbkh] [--seed N] [--out <file>] \
+                 [--list-unreachable <file>]";
+    let mut opts = jime::train::TrainOptions::default();
+    let (mut train_path, mut dev_path, mut out) =
+        (None, None, "data/learned_costs.tsv".to_string());
+    let mut anchors_path = None;
+    let mut unreachable_path = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dev" => dev_path = it.next().cloned(),
+            "--out" => out = it.next().cloned().unwrap_or(out),
+            "--epochs" => {
+                opts.epochs = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(opts.epochs)
+            }
+            "--max" => {
+                opts.max_abs = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(opts.max_abs)
+            }
+            "--min" => {
+                opts.min_abs = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(opts.min_abs)
+            }
+            "--support" => {
+                opts.min_support = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(opts.min_support)
+            }
+            "--kinds" => opts.kinds = it.next().cloned().unwrap_or(opts.kinds),
+            "--margin" => {
+                opts.margin = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(opts.margin)
+            }
+            "--step" => opts.step = it.next().and_then(|v| v.parse().ok()).unwrap_or(opts.step),
+            "--anchors" => anchors_path = it.next().cloned(),
+            "--seed" => opts.seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(opts.seed),
+            "--list-unreachable" => unreachable_path = it.next().cloned(),
+            "--anchor-weight" => {
+                opts.anchor_weight = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(opts.anchor_weight)
+            }
+            _ if train_path.is_none() => train_path = Some(a.clone()),
+            _ => {
+                eprintln!("{}", usage);
+                std::process::exit(2);
+            }
+        }
+    }
+    let Some(train_path) = train_path else {
+        eprintln!("{}", usage);
+        eprintln!("Each line: <kana><TAB><expected text>. Learns from the hand-written costs");
+        eprintln!("alone, ignoring the corrections already shipped, and writes new ones.");
+        std::process::exit(2);
+    };
+    // Before anything loads the lexicon, so the old corrections stay out of it.
+    jime::learned::disable_builtin();
+    let read = |p: &str| match std::fs::read_to_string(p) {
+        Ok(t) => parse_eval_cases(&t),
+        Err(e) => {
+            eprintln!("{}: {}", p, e);
+            std::process::exit(1);
+        }
+    };
+    let train = read(&train_path);
+    let dev = dev_path.as_deref().map(read).unwrap_or_default();
+    let anchors = anchors_path.as_deref().map(read).unwrap_or_default();
+    if let Some(path) = unreachable_path {
+        // Third column: the text with ｜ where JIME's words stop being able to spell it.
+        let conv = Converter::isolated();
+        let lines: String = jime::train::unreachable(&train, opts.threads)
+            .iter()
+            .map(|c| {
+                let hira = if c.input.is_ascii() {
+                    romaji_to_hiragana(&c.input)
+                } else {
+                    katakana_to_hiragana(&c.input)
+                };
+                let at = conv.reachable_prefix(&hira, &c.expected);
+                format!(
+                    "{}\t{}\t{}｜{}\n",
+                    c.input,
+                    c.expected,
+                    &c.expected[..at],
+                    &c.expected[at..]
+                )
+            })
+            .collect();
+        if let Err(e) = std::fs::write(&path, lines) {
+            eprintln!("{}: {}", path, e);
+            std::process::exit(1);
+        }
+        eprintln!("wrote the examples JIME can't spell to {}", path);
+        return;
+    }
+    eprintln!(
+        "training on {} sentences and {} anchors, {} for scoring",
+        train.len(),
+        anchors.len(),
+        dev.len()
+    );
+    let learned = jime::train::train(&train, &anchors, &dev, &opts, |m| eprintln!("{}", m));
+    let header = "# Cost corrections learned by `jime train` (see src/learned.rs and eval/README.md).\n\
+                  # w reading surface pos delta | p previous next delta | c noun particle lemma delta\n\
+                  # q pos next delta | r previous pos delta | b pos band delta | k pos pos delta\n\
+                  # h earlier later delta\n";
+    if let Err(e) = std::fs::write(&out, format!("{}{}", header, learned.to_tsv())) {
+        eprintln!("{}: {}", out, e);
+        std::process::exit(1);
+    }
+    eprintln!("wrote {} corrections to {}", learned.len(), out);
+}
+
+fn cmd_explain(args: &[String]) {
+    let mut target = None;
+    let mut parts = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--target" {
+            target = it.next().cloned();
+        } else {
+            parts.push(a.as_str());
+        }
+    }
+    let input = parts.join("");
+    if input.is_empty() {
+        eprintln!("Usage: jime explain [--target <text>] <romaji-or-kana>");
+        eprintln!("--target also shows the cheapest way to spell <text>, to compare.");
+        std::process::exit(2);
+    }
+    let converter = Converter::isolated();
+    let (hira, raw) = if input.is_ascii() {
+        (romaji_to_hiragana(&input), Some(input.as_str()))
+    } else {
+        (katakana_to_hiragana(&input), None)
+    };
+    if let Some(target) = &target {
+        match converter.explain_target(&hira, raw, target) {
+            Some((cost, tokens)) => {
+                println!("target:");
+                print_explained_path(cost, &tokens);
+            }
+            None => println!("target: JIME's words can't spell {}", target),
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (cost, tokens) in converter.explain(&hira, raw) {
+        let sentence: String = tokens.iter().map(|t| t.surface.as_str()).collect();
+        if !seen.insert(sentence) {
+            continue;
+        }
+        print_explained_path(cost, &tokens);
+        if seen.len() >= 5 {
+            break;
+        }
+    }
+}
+
+/// One path of `jime explain`: its total, then each word with what it added and the
+/// learned corrections that applied, marked with their letters from `src/learned.rs`.
+fn print_explained_path(cost: i32, tokens: &[jime::rerank::TokenSpan]) {
+    use jime::learned::{path_features_by_word, Feature, LearnedCosts};
+    let sentence: String = tokens.iter().map(|t| t.surface.as_str()).collect();
+    let steps: i32 = tokens.iter().map(|t| t.step_cost).sum();
+    println!(
+        "{:>6}  {}  (sentence rules {:+})",
+        cost,
+        sentence,
+        cost - steps
+    );
+    let learned = LearnedCosts::global();
+    let by_token: Vec<Vec<String>> = path_features_by_word(tokens)
+        .iter()
+        .map(|features| {
+            features
+                .iter()
+                .map(|f| {
+                    let tag = match f {
+                        Feature::Word(..) => "w",
+                        Feature::Pair(..) => "p",
+                        Feature::Colloc(..) => "c",
+                        Feature::PosNext(..) => "q",
+                        Feature::PrevPos(..) => "r",
+                        Feature::Band(..) => "b",
+                        Feature::PosPos(..) => "k",
+                        Feature::Trigger(..) => "h",
+                    };
+                    format!("{}{:+}", tag, learned.weight(f))
+                })
+                .collect()
+        })
+        .collect();
+    for (t, feats) in tokens.iter().zip(&by_token) {
+        println!(
+            "        {:>5}  {}[{}] {}  ({})",
+            t.step_cost,
+            t.surface,
+            t.reading,
+            t.pos.label(),
+            feats.join(" ")
+        );
+    }
+    println!("               end ({})", by_token[tokens.len()].join(" "));
+}
+
 fn cmd_katakana(args: &[String]) {
     let mut half = false;
     let mut parts = Vec::new();
@@ -202,6 +512,26 @@ fn cmd_dict(args: &[String]) {
             let pos = args.get(3).map(|s| s.as_str()).unwrap_or("noun");
             hist.add_custom_word(&reading, surface, pos);
             println!("Added: {} -> {} ({})", reading, surface, pos);
+        }
+        "lookup" => {
+            let Some(reading) = args.get(1) else {
+                eprintln!("Usage: jime dict lookup <reading>");
+                return;
+            };
+            let reading = if reading.is_ascii() {
+                romaji_to_hiragana(reading)
+            } else {
+                katakana_to_hiragana(reading)
+            };
+            for e in jime::lexicon::Lexicon::global().lookup(&reading) {
+                println!(
+                    "{:>5}  {}  {} ({})",
+                    e.cost,
+                    e.surface,
+                    e.pos.label(),
+                    e.lemma
+                );
+            }
         }
         "remove" | "rm" => {
             if args.len() < 3 {

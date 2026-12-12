@@ -10,12 +10,39 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct UserHistory {
+    /// What the user chose over JIME's first suggestion: reading → surface → times.
     pub selections: HashMap<String, HashMap<String, u32>>,
+    /// Counts from JIME 0.1.0, which recorded every committed segment, chosen or not.
+    /// Kept in the file but unused: they made everyday words cheap enough to split
+    /// others (今日+会 for 教会).
+    pub selections_v1: HashMap<String, HashMap<String, u32>>,
     /// Loaded from and saved to `dictionary.toml`, not the history file.
-    #[serde(skip)]
     pub custom_words: Vec<CustomWord>,
+}
+
+/// Version of the history file: 2 since `selections` holds only what the user chose.
+const HISTORY_VERSION: u32 = 2;
+
+type Selections = HashMap<String, HashMap<String, u32>>;
+
+#[derive(Deserialize, Default)]
+struct HistoryFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    selections: Selections,
+    #[serde(default)]
+    selections_v1: Selections,
+}
+
+#[derive(Serialize)]
+struct HistoryFileRef<'a> {
+    version: u32,
+    selections: &'a Selections,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    selections_v1: &'a Selections,
 }
 
 /// Learning history and custom words shared by every input session in a process.
@@ -46,7 +73,6 @@ impl HistoryStore {
             .clone()
     }
 
-    /// A store that starts empty and is never written to disk.
     pub fn in_memory() -> Arc<HistoryStore> {
         Arc::new(Self::open(None, None))
     }
@@ -127,8 +153,13 @@ impl UserHistory {
         let mut hist = Self::default();
         if let Some(p) = history_path {
             if let Ok(data) = fs::read_to_string(p) {
-                if let Ok(parsed) = serde_json::from_str::<UserHistory>(&data) {
-                    hist.selections = parsed.selections;
+                if let Ok(parsed) = serde_json::from_str::<HistoryFile>(&data) {
+                    if parsed.version < HISTORY_VERSION {
+                        hist.selections_v1 = parsed.selections;
+                    } else {
+                        hist.selections = parsed.selections;
+                        hist.selections_v1 = parsed.selections_v1;
+                    }
                 }
             }
         }
@@ -156,7 +187,12 @@ impl UserHistory {
                     .mode(0o700)
                     .create(parent);
             }
-            if let Ok(json) = serde_json::to_string(self) {
+            let file = HistoryFileRef {
+                version: HISTORY_VERSION,
+                selections: &self.selections,
+                selections_v1: &self.selections_v1,
+            };
+            if let Ok(json) = serde_json::to_string(&file) {
                 let tmp = p.with_extension("json.tmp");
                 let _ = fs::remove_file(&tmp);
                 let written = fs::OpenOptions::new()
@@ -206,9 +242,9 @@ impl UserHistory {
         *count = count.saturating_add(1);
     }
 
-    /// Records a committed segment. When the segment ends in kana that stayed
-    /// kana (拓海さん, 汽車で), the leading word is recorded too (拓海 for たくみ),
-    /// because conversion scores individual words, not whole segments.
+    /// Records a segment the user chose. If it ends in kana that stayed kana
+    /// (拓海さん, 汽車で), the leading word (拓海 for たくみ) is recorded too, because
+    /// conversion scores words, not segments.
     pub fn record_segment(&mut self, reading: &str, surface: &str) {
         self.record_selection(reading, surface);
         let shared_tail: usize = reading
@@ -234,7 +270,7 @@ impl UserHistory {
         if is_single_mora_hiragana(reading) {
             return None;
         }
-        self.selections.get(reading)
+        self.selections.get(reading).filter(|m| !m.is_empty())
     }
 
     pub fn add_custom_word(&mut self, reading: &str, surface: &str, pos: &str) {
@@ -266,7 +302,7 @@ impl UserHistory {
         if let Some(map) = self.selections.get(reading) {
             if let Some(&count) = map.get(surface) {
                 let capped = count.min(10) as i32;
-                return -(capped * 35);
+                return -(capped * 45);
             }
         }
         0
@@ -288,6 +324,7 @@ impl UserHistory {
                     lemma: w.surface.clone(),
                     pos,
                     cost: 30,
+                    band: crate::lexicon::cost_band(30),
                 });
             }
         }

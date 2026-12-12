@@ -1,10 +1,10 @@
 pkgname=jime
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="JIME: Contextual Japanese Input Method Engine and kana-kanji converter for Linux"
 arch=('x86_64' 'aarch64')
 url="https://github.com/takumiymd/jime"
-license=('MIT' 'BSD-3-Clause' 'NAIST-2003')
+license=('MIT' 'BSD-3-Clause' 'NAIST-2003' 'CC-BY-2.0')
 depends=('fcitx5' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'gcc' 'pkgconf')
 source=()

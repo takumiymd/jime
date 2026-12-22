@@ -92,6 +92,8 @@ pub extern "C" fn jime_session_new() -> *mut JimeSession {
                 .name("jime-warm-up".into())
                 .spawn(|| {
                     crate::lexicon::Lexicon::global();
+                    // Loading the model takes a moment; do it before the first Space.
+                    crate::kanaformer::Kanaformer::global();
                 });
         });
         let inner = InputSession::new();
@@ -117,23 +119,72 @@ pub unsafe extern "C" fn jime_session_free(ptr: *mut JimeSession) {
     }
 }
 
+/// Sets the text before the cursor, as the app reports it (UTF-8). Null or empty clears it.
+/// Only the last [`crate::session::MAX_CONTEXT`] characters are kept, in memory.
+#[no_mangle]
+pub unsafe extern "C" fn jime_session_set_context(ptr: *mut JimeSession, text: *const c_char) {
+    let Some(sess) = ptr.as_mut() else {
+        return;
+    };
+    let text = if text.is_null() {
+        ""
+    } else {
+        std::ffi::CStr::from_ptr(text).to_str().unwrap_or("")
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| sess.inner.set_context(text)));
+}
+
+/// The field changed or its cursor moved: forgets the composition and the text before it.
 #[no_mangle]
 pub unsafe extern "C" fn jime_session_reset(ptr: *mut JimeSession) {
     if let Some(sess) = ptr.as_mut() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             sess.inner.reset();
+            sess.inner.forget_context();
             sess.last_resp = sess.inner.snapshot(false);
             sess.sync_cache();
         }));
     }
 }
 
+/// Handles a key. When JIME leaves the key to the app, the text before the cursor is kept
+/// in step with what the app does with it, for apps that don't report that text.
 #[no_mangle]
 pub unsafe extern "C" fn jime_session_process_key(
     ptr: *mut JimeSession,
     keysym: u32,
     mods: u32,
 ) -> bool {
+    let handled = process_key(ptr, keysym, mods);
+    if !handled {
+        if let Some(sess) = ptr.as_mut() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                note_app_key(&mut sess.inner, keysym, mods)
+            }));
+        }
+    }
+    handled
+}
+
+fn note_app_key(s: &mut InputSession, keysym: u32, mods: u32) {
+    const MODIFIERS: std::ops::RangeInclusive<u32> = 0xffe1..=0xffee;
+    const XKB_KEY_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
+    if MODIFIERS.contains(&keysym) || keysym == XKB_KEY_ISO_LEVEL3_SHIFT {
+        return;
+    }
+    if (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) != 0 {
+        s.forget_context();
+        return;
+    }
+    match keysym {
+        XKB_KEY_BACKSPACE => s.context_backspace(),
+        XKB_KEY_RETURN | XKB_KEY_KP_ENTER => s.push_context("\n"),
+        0x20..=0x7e => s.push_context(&(keysym as u8 as char).to_string()),
+        _ => s.forget_context(),
+    }
+}
+
+unsafe fn process_key(ptr: *mut JimeSession, keysym: u32, mods: u32) -> bool {
     let Some(sess) = ptr.as_mut() else {
         return false;
     };
@@ -453,4 +504,55 @@ pub unsafe extern "C" fn jime_session_selected_candidate(ptr: *const JimeSession
     ptr.as_ref()
         .map(|s| s.last_resp.selected_candidate)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    fn context(sess: *mut JimeSession) -> String {
+        unsafe { (*sess).inner.context().to_string() }
+    }
+
+    #[test]
+    fn the_text_before_the_cursor_follows_the_app_and_the_commits() {
+        unsafe {
+            jime_session_set_context(ptr::null_mut(), ptr::null());
+            let sess = jime_session_new();
+
+            let before = CString::new("傘を持って").unwrap();
+            jime_session_set_context(sess, before.as_ptr());
+            assert_eq!(context(sess), "傘を持って");
+
+            for k in *b"ka" {
+                assert!(jime_session_process_key(sess, k as u32, 0));
+            }
+            assert!(jime_session_process_key(sess, XKB_KEY_RETURN, 0));
+            assert_eq!(context(sess), "傘を持ってか");
+
+            assert!(!jime_session_process_key(sess, XKB_KEY_BACKSPACE, 0));
+            assert!(!jime_session_process_key(sess, XKB_KEY_RETURN, 0));
+            assert!(!jime_session_process_key(sess, 0xffe1, MOD_SHIFT));
+            assert_eq!(context(sess), "傘を持って\n");
+
+            assert!(!jime_session_process_key(sess, XKB_KEY_LEFT, 0));
+            assert_eq!(context(sess), "");
+            jime_session_set_context(sess, before.as_ptr());
+            assert!(!jime_session_process_key(sess, b'v' as u32, MOD_CTRL));
+            assert_eq!(context(sess), "");
+
+            let long = CString::new("あ".repeat(100) + "終わり").unwrap();
+            jime_session_set_context(sess, long.as_ptr());
+            assert_eq!(context(sess).chars().count(), crate::session::MAX_CONTEXT);
+            assert!(context(sess).ends_with("終わり"));
+            jime_session_reset(sess);
+            assert_eq!(context(sess), "");
+            jime_session_set_context(sess, before.as_ptr());
+            jime_session_set_context(sess, ptr::null());
+            assert_eq!(context(sess), "");
+
+            jime_session_free(sess);
+        }
+    }
 }

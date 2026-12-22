@@ -358,7 +358,6 @@ enum Piece {
     Other(u8),
 }
 
-/// Splits ASCII `input` left to right into English-spelled tech terms and other bytes.
 fn scan_tech_terms(input: &str) -> impl Iterator<Item = Piece> + '_ {
     let lower = input.to_ascii_lowercase();
     let bytes = input.as_bytes();

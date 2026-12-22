@@ -40,6 +40,7 @@ fn main() {
             }
         }
         "doctor" => cmd_doctor(),
+        "model" => cmd_model(),
         "help" | "--help" | "-h" => print_usage(),
         "version" | "--version" | "-V" => {
             println!("jime {}", env!("CARGO_PKG_VERSION"));
@@ -72,6 +73,37 @@ fn print_usage() {
     println!("  jime dict lookup <reading>               Show the built-in words for a reading");
     println!("  jime daemon [socket]                     Start UNIX socket conversion daemon");
     println!("  jime doctor                              Diagnose Linux / Wayland / Fcitx5 setup");
+    println!("  jime model < lines.tsv                   Run kanaformer alone on context<TAB>kana[<TAB>text]...");
+}
+
+/// Kanaformer by itself, for checking it against the Python model: each line of stdin is
+/// `context<TAB>kana<TAB>text...`; prints the model's own text, then each text's surprise
+/// in nats.
+fn cmd_model() {
+    let Some(model) = jime::kanaformer::Kanaformer::global() else {
+        eprintln!("no kanaformer model: set JIME_KANAFORMER or install jime/kanaformer.bin");
+        std::process::exit(1);
+    };
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        let mut fields = line.split('\t');
+        let context = fields.next().unwrap_or("").replace("\\n", "\n");
+        let kana = fields.next().unwrap_or("");
+        let texts: Vec<&str> = fields.collect();
+        let Some(reading) = model.read(&context, kana) else {
+            let _ = writeln!(out);
+            continue;
+        };
+        let mut row = vec![model.convert(&reading)];
+        row.extend(
+            model
+                .surprise(&reading, &texts)
+                .iter()
+                .map(|s| format!("{s:.4}")),
+        );
+        let _ = writeln!(out, "{}", row.join("\t"));
+    }
 }
 
 fn cmd_convert(args: &[String]) {
@@ -158,21 +190,26 @@ fn cmd_eval(args: &[String]) {
     let mut show_failures = false;
     let mut tsv = false;
     let mut diagnose = false;
+    let mut nbest = false;
     let mut files = Vec::new();
     for a in args {
         match a.as_str() {
             "--failures" | "-f" => show_failures = true,
             "--tsv" => tsv = true,
             "--diagnose" => diagnose = true,
+            "--nbest" => nbest = true,
             _ => files.push(a.as_str()),
         }
     }
     if files.is_empty() {
-        eprintln!("Usage: jime eval [--failures | --tsv | --diagnose] <file.tsv>...");
-        eprintln!("Each line: <kana or romaji><TAB><expected text>; # starts a comment.");
+        eprintln!("Usage: jime eval [--failures | --tsv | --diagnose | --nbest] <file.tsv>...");
+        eprintln!("Each line: <kana or romaji><TAB><expected text>[<TAB><text before it>];");
+        eprintln!("\\n in the text before it is a new line, and # starts a comment.");
         eprintln!("--tsv prints input, expected and actual for every case (summary on stderr).");
         eprintln!("--diagnose sorts each miss: the words can't spell it, the search dropped it,");
         eprintln!("or it scored below the output (with the cost gap).");
+        eprintln!("--nbest prints input, expected and the five best sentences as cost:sentence,");
+        eprintln!("as the lattice ranks them, before Kanaformer reads them.");
         std::process::exit(2);
     }
     for path in files {
@@ -184,6 +221,12 @@ fn cmd_eval(args: &[String]) {
             }
         };
         let cases = parse_eval_cases(&text);
+        if nbest {
+            for line in jime::benchmark::nbest(&cases, jime::rerank::EXTERNAL_SCORER_TOP_N) {
+                println!("{}", line);
+            }
+            continue;
+        }
         let summary = run_eval(&cases);
         if diagnose {
             let misses = jime::benchmark::diagnose(&summary.results);
@@ -659,4 +702,24 @@ fn cmd_doctor() {
             "not installed yet (run ./install.sh)"
         }
     );
+
+    let off = env::var_os("JIME_KANAFORMER").is_some_and(|v| v.is_empty());
+    let model = match jime::kanaformer::Kanaformer::path() {
+        None if off => "off ($JIME_KANAFORMER is empty)".to_string(),
+        None => "not installed: converting with the dictionary alone (make model, then install)"
+            .to_string(),
+        Some(p) => match jime::kanaformer::Kanaformer::load(&p) {
+            Ok(m) => {
+                let about: serde_json::Value = serde_json::from_str(m.about()).unwrap_or_default();
+                let name = about["name"].as_str().unwrap_or("unnamed");
+                let size = about["parameters"]
+                    .as_f64()
+                    .map(|n| format!(", {:.1}M parameters", n / 1e6))
+                    .unwrap_or_default();
+                format!("{} ({}{})", p.display(), name, size)
+            }
+            Err(e) => format!("unusable, {}", e),
+        },
+    };
+    println!("Kanaformer      : {}", model);
 }

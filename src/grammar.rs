@@ -162,11 +162,15 @@ pub fn connection_cost(left: Pos, right: Pos) -> i32 {
             Adjective | AdjectiveKu | VerbRentai | VerbTeForm | VerbRenyokei | VerbMizen
             | VerbKatei,
         ) => 180,
+        // A reading can start with a particle or an ending when the start of the sentence
+        // was already committed: 駅まで [commit] にいくよ → に行くよ. Costly enough that a
+        // word still wins on its own (にほん → 日本, はし → 橋), cheap enough that it beats
+        // a one-kana noun glued to the rest (二行くよ, 歯世界一周).
         (
             Bos,
             ParticleCase | ParticleBind | ParticleConj | ParticleFinal | AuxiliaryMasu
             | AuxiliaryTe | AuxiliaryCopula | AuxiliaryVoice | Suffix,
-        ) => 2500,
+        ) => 1100,
 
         (
             Determiner,

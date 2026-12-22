@@ -9,6 +9,8 @@ Existing Linux Japanese input methods such as `fcitx5-mozc` rely on a static 2-g
 
 JIME replaces both behaviors with a **Single-Mora Katakana Priority Engine** and a **Hybrid Skip-Bigram Collocation Lattice + Contextual Sentence Reranker** that converts multi-clause sentences in a few milliseconds.
 
+Since 0.9, JIME also runs **[Kanaformer](https://github.com/takumiymd/kanaformer)**, a neural kana-kanji model trained from scratch for JIME. It reads the kana you typed and the text before the cursor, ranks the dictionary's best sentences and proposes its own, on the CPU in about 20 ms, offline. On held-out sentences it raises the share with every word right from 91.6% to 94.0%, and on the everyday messages its settings were chosen on, from 85.7% to 95.2% ([General accuracy](#4-general-accuracy)). The model is a separate 27 MB file: without it, JIME converts with its dictionary alone, as before.
+
 ---
 
 ## Target cases: JIME vs. Mozc (`3.34.6239.2`)
@@ -17,7 +19,8 @@ These tables are JIME's regression suite: the cases it was built to handle. JIME
 
 - **Mozc results** were recorded by hand in fcitx5-mozc 3.34.6239.2 and are stored as fixed strings in [`src/benchmark.rs`](src/benchmark.rs). The benchmark command re-runs only the JIME side.
 - **Inputs are typed the same way in both engines.** Some type the particle は as `wa` (for example `niwaniwa…`), which JIME reads as は and Mozc reads literally as わ.
-- **Timing:** about 0.3–0.8 ms per sentence on an AMD Ryzen AI 9 HX 370 on its balanced power profile (more on a power-saving one), after a one-time dictionary load of about 0.25 s.
+- **Timing:** about 0.3–0.8 ms per sentence on an AMD Ryzen AI 9 HX 370 on its balanced power profile (more on a power-saving one), after a one-time dictionary load of about 0.25 s. With Kanaformer, about 20 ms.
+- **The tables show the dictionary and lattice alone** (`JIME_KANAFORMER= jime benchmark`, 25 / 25). With Kanaformer installed, 22 of the 25 match: it writes 鍵を**かけて** (another accepted spelling), 庭には**ニワニワ鳥**がいる, and 揺れたが**地震**がある. See [Known Limitations](#known-limitations).
 
 Run the JIME side, with per-case timings for your machine:
 
@@ -80,17 +83,26 @@ JIME still gets some everyday sentences wrong; see [Known Limitations](#known-li
 ### 4. General accuracy
 
 The target cases above show coverage, not general accuracy. For that, JIME is scored on
-1,000 held-out Japanese sentences from [Tatoeba](https://tatoeba.org) that no rule or
-learned correction was tuned on (`eval/tatoeba_test.tsv`):
+1,000 held-out Japanese sentences from [Tatoeba](https://tatoeba.org) that no rule, learned
+correction or model setting was tuned on (`eval/tatoeba_test.tsv`), scored once for this
+release:
 
-| Measure | Result |
-| :--- | :--- |
-| Sentences with every word right | **90.6%** |
-| Sentences character-for-character identical | 65.7% |
+| Measure | Dictionary alone | With Kanaformer |
+| :--- | :---: | :---: |
+| Sentences with every word right | 91.6% | **94.0%** |
+| Sentences character-for-character identical | **66.7%** | 62.7% |
+| Time per sentence | 0.6 ms | 21 ms |
 
 "Every word right" also counts a valid spelling other than the original's (何時頃 for
-何時ごろ, 致します for いたします). See [`eval/README.md`](eval/README.md) for how the sets are
-made and scored.
+何時ごろ, 致します for いたします). Kanaformer learned from web text, so it more often picks
+the other valid spelling (1日 for 一日, なんか for 何か): more sentences are right, and fewer
+are identical. JIME 0.2.0 scored 90.6% and 65.7%.
+
+On 628 everyday chat and work messages (`eval/everyday_test.tsv`), the gain is larger:
+85.7% of messages with every word right with the dictionary alone, 95.2% with Kanaformer.
+Its ranking weights were chosen on a copy of these messages (with readings as people type
+them), so this is not a held-out score. See [`eval/README.md`](eval/README.md) for how the
+sets are made and scored.
 
 ---
 
@@ -110,10 +122,17 @@ JIME is structured as a zero-GC Rust library (`libjime.a` / `libjime.so`), a sta
    - Enforces standard Japanese orthography for subsidiary verbs after `-te` forms (`持っていった`, `やってみた`), idioms such as `うまくいきません`, and formal nouns (`こと`, `ため`, `ほう`, `うち`).
 4. **Learned Cost Corrections ([`src/learned.rs`](src/learned.rs), [`src/train.rs`](src/train.rs), [`data/learned_costs.tsv`](data/learned_costs.tsv))**:
    - On top of the hand-written costs, JIME applies corrections learned from about 230,000 example sentences: per word, per word pair, per `(Noun, Particle, Predicate)` triple, including ones with the particle dropped, as in chat (`写真撮った`), and per pair of content words a few words apart (`ピクルス` … `瓶`). Corrections per part of speech and word-frequency band, and per pair of parts of speech, adjust the hand-written tables themselves.
-   - `jime train` relearns them with an averaged structured perceptron: it converts each example and makes the right path cheaper and the best wrong one dearer, until the right one wins by a clear margin. Conversions listed in [`eval/anchors.tsv`](eval/anchors.tsv) are guaranteed to stay right. See [`eval/README.md`](eval/README.md).
+   - `jime train` relearns them with an averaged structured perceptron: it converts each example and makes the right path cheaper and the best wrong one dearer, until the right one wins by a clear margin. Conversions listed in [`eval/anchors.tsv`](eval/anchors.tsv) are guaranteed to stay right in the lattice (Kanaformer changes 4 of them; see [Known Limitations](#known-limitations)). See [`eval/README.md`](eval/README.md).
 5. **Contextual Sentence Reranker ([`src/rerank.rs`](src/rerank.rs))**:
    - Rescores complete sentence candidates with hand-written rules that look across clauses (for example, penalizing `恥` next to `橋`, or `触る` together with `雨`).
-   - Optionally adds a score from an external scorer process you run yourself, such as a local language model, over a Unix socket: `$JIME_NEURAL_SOCKET`, or `$XDG_RUNTIME_DIR/jime-neural.sock` if it exists. For the best 5 sentence candidates, JIME writes the sentence as a UTF-8 line, reads back an integer (lower is better) until the scorer closes the connection, and waits at most 15 ms per step. No scorer ships with JIME.
+   - When Kanaformer isn't installed, optionally adds a score from an external scorer process you run yourself, such as a local language model, over a Unix socket: `$JIME_NEURAL_SOCKET`, or `$XDG_RUNTIME_DIR/jime-neural.sock` if it exists. For the best 5 sentence candidates, JIME writes the sentence as a UTF-8 line, reads back an integer (lower is better) until the scorer closes the connection, and waits at most 15 ms per step. No scorer ships with JIME.
+
+6. **Kanaformer ([`src/kanaformer.rs`](src/kanaformer.rs), [`src/math.rs`](src/math.rs))**:
+   - An encoder-decoder Transformer over characters (26.6M parameters, an alphabet of 3,562 characters), trained from scratch on Japanese web text (FineWeb-2), Tatoeba, and sentences written for JIME's own mistakes. The encoder reads up to 64 characters before the cursor and the kana; the decoder writes the text one character at a time.
+   - Runs in plain Rust with no dependencies: 8-bit weights with one scale per row (a 27 MB file), AVX2 and FMA when the CPU has them, large products shared between up to four threads. The candidates are decoded together as a tree, since most share their beginning. On the same inputs it writes what the trained PyTorch model writes.
+   - The lattice proposes its 8 best sentences; the model scores them and writes its own, which JIME spells with its dictionary's words where it can. Each sentence costs 400 per nat of the model's surprise plus the lattice's cost × (1 + 10 / the reading's length), so short readings lean on the dictionary.
+   - Never overruled: words you taught JIME, English terms typed in romaji, and symbols typed by name (`yajirushi` → `→`, `kakkowara` → `（笑）`).
+   - Found at `$JIME_KANAFORMER`, `~/.local/share/jime/kanaformer.bin`, `/usr/local/share/jime/kanaformer.bin` or `/usr/share/jime/kanaformer.bin`; loaded in the background when a session starts. `JIME_KANAFORMER=` (empty) turns it off.
 
 ---
 
@@ -153,11 +172,12 @@ JIME is structured as a zero-GC Rust library (`libjime.a` / `libjime.so`), a sta
 
 - **Rust** (`cargo`, `rustc`)
 - **Fcitx5** (`fcitx5`) and **C++20 compiler** (`gcc` / `clang`, `pkgconf`)
+- **curl**, to download the Kanaformer model (27 MB) once
 
 Tested on Arch Linux with fcitx5 5.1.21 under Wayland (Hyprland).
 
 ```sh
-sudo pacman -S --needed rust gcc pkgconf fcitx5
+sudo pacman -S --needed rust gcc pkgconf fcitx5 curl
 ```
 
 ### Build & Install
@@ -180,13 +200,15 @@ Then enable `jime` in `~/.config/fcitx5/profile` (or via `fcitx5-configtool`) an
 fcitx5-remote -r
 ```
 
+`install.sh` downloads Kanaformer from the GitHub release with `make model` and checks it against [`data/kanaformer.sha256`](data/kanaformer.sha256). If the download fails, JIME is installed without it and converts with its dictionary alone; run `make model` and install again later. `jime doctor` shows which model is in use.
+
 ### CLI only (crates.io)
 
 ```sh
 cargo install jime
 ```
 
-This installs the `jime` command-line converter only. The fcitx5 engine needs a checkout of this repository and `./install.sh`.
+This installs the `jime` command-line converter only, without the model; put `kanaformer.bin` from the release into `~/.local/share/jime/` to use it. The fcitx5 engine needs a checkout of this repository and `./install.sh`.
 
 ---
 
@@ -200,13 +222,13 @@ jime katakana --half konpyuuta
 jime hiragana カレーライス
 jime repl
 jime benchmark
-jime eval --failures eval/tatoeba_dev.tsv   # score against input/expected pairs
+jime eval --failures eval/tatoeba_dev.tsv   # score against input, expected[, text before] lines
 jime explain kishanokisha                   # show how the best paths were scored
 jime dict lookup kisha                      # the built-in words for a reading
 jime dict add yamadatakumi TakumiYamada proper
 jime dict list
 jime daemon
-jime doctor
+jime doctor                                 # the environment, the addon and the model
 ```
 
 ---
@@ -216,6 +238,8 @@ jime doctor
 - Learning history: `~/.local/share/jime/history.json`, readable only by you. It records what you chose yourself: a candidate other than the first suggestion, a segment you resized, or a forced kana or romaji form. Text you commit as suggested is not recorded. What you picked comes first the next time the same segment is converted; once you have picked two spellings for one reading (`橋を` and `箸を`), the words around it decide between them. Delete the file at any time to reset learning. A file written by JIME 0.1.0 also holds that version's counts of every committed segment; they stay in the file but are no longer used, because they made everyday words cheap enough to split other words (`今日会` for `教会`).
 - Custom words (`jime dict add`): `~/.config/jime/dictionary.toml`. A running fcitx5 picks up changes on the next conversion.
 - All apps share one learning history, so what you teach JIME in one app applies everywhere.
+- The text before the cursor: Kanaformer reads up to 64 characters of it, from the app when it reports its text (fcitx5's surrounding text), otherwise what you typed in that field since it was last reset. It stays in memory only: it is never written to disk, never sent anywhere, and forgotten when the field or the cursor changes. Password and other sensitive fields are skipped entirely.
+- Kanaformer never learns from what you type. The model file is the same for everyone.
 
 ---
 
@@ -223,7 +247,8 @@ jime doctor
 
 JIME is still a young engine. Things to know before switching from Mozc:
 
-- **Accuracy outside the target cases.** About one sentence in ten still has a wrong word (see [General accuracy](#4-general-accuracy)). Most of them are homophones that only the meaning can settle (紙 or 髪, 保健 or 保険) and rare words. Please [open an issue](https://github.com/takumiymd/jime/issues) with the romaji you typed and the result you expected.
+- **Accuracy outside the target cases.** With Kanaformer, about one sentence in sixteen still has a wrong word; with the dictionary alone, one in twelve (see [General accuracy](#4-general-accuracy)). Most of them are homophones that only the meaning can settle (紙 or 髪, 保健 or 保険) and rare words. Please [open an issue](https://github.com/takumiymd/jime/issues) with the romaji you typed and the result you expected.
+- **Kanaformer in 0.9.0 is a trial model.** It trained for four hours; JIME 1.0 will ship a model trained for weeks. It is weakest on rare and encyclopedic words (it never saw Wikipedia), it changes 4 of the 306 conversions in [`eval/anchors.tsv`](eval/anchors.tsv) and 3 of the 25 target cases (2人 → 2里, 庭には二羽鶏がいる → 庭にはニワニワ鳥がいる), and it makes conversion about 20 ms instead of 1 ms, more on a CPU without AVX2. It needs about 50 MB more memory. Set `JIME_KANAFORMER=` (empty) in fcitx5's environment to convert as 0.2.0 did.
 - **Single kana converts to katakana first, by design.** Press `Space` again for hiragana, or pick a kanji by number.
 - **No prediction or suggestions** while you type.
 - **No cursor movement inside the composing text.** `Left`/`Right` move between segments after conversion.
@@ -236,5 +261,7 @@ JIME is still a young engine. Things to know before switching from Mozc:
 ## License
 
 JIME's source code is MIT © [Takumi Yamada](https://github.com/takumiymd).
+
+The Kanaformer model (`kanaformer.bin`, attached to releases) is also MIT © [Takumi Yamada](https://github.com/takumiymd), trained on [FineWeb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) (ODC-By 1.0), Tatoeba (CC BY 2.0 FR) and sentences written for JIME.
 
 The dictionary in `data/dictionary.tsv` is derived from [Mozc](https://github.com/google/mozc)'s open-source dictionary (BSD-3-Clause, Google) and IPAdic (NAIST / ICOT terms), with some public-domain data. The corrections in `data/learned_costs.tsv` and the sentences in `eval/tatoeba_*.tsv` come from [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

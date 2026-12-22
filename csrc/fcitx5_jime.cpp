@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -6,6 +7,7 @@
 
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/key.h>
+#include <fcitx-utils/utf8.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
 #include <fcitx/addonmanager.h>
@@ -17,6 +19,7 @@
 #include <fcitx/inputmethodentry.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <fcitx/surroundingtext.h>
 #include <fcitx/text.h>
 
 extern "C" {
@@ -25,6 +28,7 @@ struct JimeSession;
 JimeSession *jime_session_new();
 void jime_session_free(JimeSession *ptr);
 void jime_session_reset(JimeSession *ptr);
+void jime_session_set_context(JimeSession *ptr, const char *text);
 bool jime_session_process_key(JimeSession *ptr, uint32_t keysym, uint32_t mods);
 bool jime_session_select_candidate(JimeSession *ptr, size_t idx);
 const char *jime_session_flush(JimeSession *ptr);
@@ -116,6 +120,12 @@ public:
         uint32_t sym = static_cast<uint32_t>(keyEvent.key().sym());
         uint32_t mods = static_cast<uint32_t>(keyEvent.key().states());
 
+        // Where the app doesn't report it, the session keeps what it saw typed.
+        std::string before;
+        if (textBeforeCursor(ic, before)) {
+            jime_session_set_context(state->session(), before.c_str());
+        }
+
         if (jime_session_process_key(state->session(), sym, mods)) {
             keyEvent.filterAndAccept();
             const char *committed = jime_session_committed(state->session());
@@ -157,6 +167,30 @@ public:
     }
 
 private:
+    /// The last kMaxContext characters before the cursor (or before the selection), when
+    /// the app reports its text. False when it doesn't, or the text isn't valid UTF-8.
+    static bool textBeforeCursor(fcitx::InputContext *ic, std::string &out) {
+        constexpr unsigned int kMaxContext = 64;
+        if (!ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)) {
+            return false;
+        }
+        const auto &surrounding = ic->surroundingText();
+        if (!surrounding.isValid()) {
+            return false;
+        }
+        const std::string &text = surrounding.text();
+        const size_t length = fcitx::utf8::lengthValidated(text);
+        const unsigned int end = std::min(surrounding.cursor(), surrounding.anchor());
+        if (length == fcitx::utf8::INVALID_LENGTH || end > length) {
+            return false;
+        }
+        const unsigned int start = end > kMaxContext ? end - kMaxContext : 0;
+        const auto from = fcitx::utf8::ncharByteLength(text.begin(), start);
+        const auto to = fcitx::utf8::ncharByteLength(text.begin(), end);
+        out.assign(text, static_cast<size_t>(from), static_cast<size_t>(to - from));
+        return true;
+    }
+
     static bool isPrivateField(fcitx::InputContext *ic) {
         constexpr auto sensitive = static_cast<fcitx::CapabilityFlag>(1ULL << 36);
         const auto flags = ic->capabilityFlags();

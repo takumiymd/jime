@@ -26,8 +26,10 @@ pub mod ffi;
 pub mod grammar;
 pub mod history;
 pub mod kana;
+pub mod kanaformer;
 pub mod learned;
 pub mod lexicon;
+pub(crate) mod math;
 pub mod rerank;
 pub mod romaji;
 pub mod session;
@@ -1233,6 +1235,18 @@ mod tests {
         assert_eq!(b.convert_romaji("yamadatakumi").surface(), "TakumiYamada");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_eval_cases_read_an_optional_context() {
+        let cases = parse_eval_cases("# comment\nあめ\t雨\nふる\t降る\t傘を\\n雨が\n\n");
+        assert_eq!(cases.len(), 2);
+        assert_eq!(
+            (cases[0].input.as_str(), cases[0].context.as_str()),
+            ("あめ", "")
+        );
+        assert_eq!(cases[1].expected, "降る");
+        assert_eq!(cases[1].context, "傘を\n雨が");
     }
 
     #[test]

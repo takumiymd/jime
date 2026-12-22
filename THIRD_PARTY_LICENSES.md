@@ -144,3 +144,25 @@ license (CC BY 2.0 FR). Changes: sentences were filtered, split at sentence
 ends, given machine-generated kana readings (MeCab with UniDic), and in
 `data/learned_costs.tsv` reduced to statistics about word choices. See
 `eval/README.md` for how the files are made.
+
+---
+
+## The Kanaformer model (`kanaformer.bin`)
+
+The model file is attached to JIME's releases rather than kept in this repository
+(`make model` downloads it; `data/kanaformer.sha256` is its checksum). Its weights are
+MIT-licensed, © Takumi Yamada, like JIME's source code. It was trained from scratch, not
+derived from another model, on:
+
+- **FineWeb-2** by Hugging Face, Japanese subset (`jpn_Jpan`), made available under the
+  [Open Data Commons Attribution License (ODC-By) v1.0](https://opendatacommons.org/licenses/by/1-0/)
+  and subject to [Common Crawl's terms of use](https://commoncrawl.org/terms-of-use).
+  Changes: a sample of the data was taken, documents from Wikipedia and its mirrors were
+  removed, documents were split into sentences, sentences were filtered and given
+  machine-generated kana readings (MeCab with UniDic).
+- **Tatoeba** sentences (CC BY 2.0 FR, as described above), with the same kind of readings.
+- **Sentences written by Claude** (Anthropic) for JIME, in `training/claude_sentences.tsv`,
+  each built around a word pair JIME had confused.
+
+The model contains no copy of these texts; it holds 26.6 million learned numbers.
+

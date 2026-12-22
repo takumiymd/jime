@@ -16,7 +16,13 @@ JIME_BIN := target/release/jime
 JIME_STATICLIB := target/release/libjime.a
 JIME_ADDON := target/release/libfcitx5_jime.so
 
-.PHONY: all cli fcitx5 test bench clean install install-user check-built
+# The model is a release asset, not in the repository; JIME works without it.
+MODEL := data/kanaformer.bin
+MODEL_RELEASE ?= v0.9.0
+MODEL_URL ?= https://github.com/takumiymd/jime/releases/download/$(MODEL_RELEASE)/kanaformer.bin
+MODEL_SHA256 := $(shell cut -d' ' -f1 data/kanaformer.sha256)
+
+.PHONY: all cli fcitx5 test bench clean install install-user check-built model check-model
 
 all: cli fcitx5
 
@@ -36,6 +42,21 @@ test:
 bench: cli
 	./$(JIME_BIN) benchmark
 
+model: $(MODEL)
+
+$(MODEL): data/kanaformer.sha256
+	@if [ -f "$@" ] && echo "$(MODEL_SHA256)  $@" | sha256sum -c --status; then \
+		touch "$@"; \
+	else \
+		echo "downloading $(MODEL_URL)"; \
+		curl -fL --retry 3 -o "$@.part" "$(MODEL_URL)" && \
+		echo "$(MODEL_SHA256)  $@.part" | sha256sum -c --quiet && \
+		mv "$@.part" "$@"; \
+	fi
+
+check-model:
+	@echo "$(MODEL_SHA256)  $(MODEL)" | sha256sum -c --quiet
+
 check-built:
 	@for f in $(JIME_BIN) $(JIME_ADDON); do \
 		if [ ! -f "$$f" ]; then \
@@ -51,6 +72,11 @@ install: check-built
 	install -Dm644 data/fcitx5/inputmethod/jime.conf "$(DESTDIR)$(FCITX_IMDIR)/jime.conf"
 	install -Dm644 LICENSE "$(DESTDIR)$(LICENSEDIR)/LICENSE"
 	install -Dm644 THIRD_PARTY_LICENSES.md "$(DESTDIR)$(LICENSEDIR)/THIRD_PARTY_LICENSES.md"
+	@if [ -f $(MODEL) ]; then \
+		echo "$(MODEL_SHA256)  $(MODEL)" | sha256sum -c --quiet && install -Dm644 $(MODEL) "$(DESTDIR)$(PREFIX)/share/jime/kanaformer.bin"; \
+	else \
+		echo "note: no $(MODEL), so JIME will convert with its dictionary alone (run 'make model')"; \
+	fi
 
 install-user: check-built
 	install -Dm755 $(JIME_BIN) "$(HOME)/.local/bin/jime"
@@ -59,6 +85,11 @@ install-user: check-built
 	install -Dm644 data/fcitx5/inputmethod/jime.conf "$(HOME)/.local/share/fcitx5/inputmethod/jime.conf"
 	install -Dm644 LICENSE "$(HOME)/.local/share/licenses/jime/LICENSE"
 	install -Dm644 THIRD_PARTY_LICENSES.md "$(HOME)/.local/share/licenses/jime/THIRD_PARTY_LICENSES.md"
+	@if [ -f $(MODEL) ]; then \
+		echo "$(MODEL_SHA256)  $(MODEL)" | sha256sum -c --quiet && install -Dm644 $(MODEL) "$(HOME)/.local/share/jime/kanaformer.bin"; \
+	else \
+		echo "note: no $(MODEL), so JIME will convert with its dictionary alone (run 'make model')"; \
+	fi
 
 clean:
 	cargo clean

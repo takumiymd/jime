@@ -2,9 +2,10 @@ use crate::collocation::{collocation_bonus, modifier_collocation_bonus};
 use crate::grammar::{connection_cost, Pos};
 use crate::history::{HistoryStore, UserHistory};
 use crate::kana::{
-    hiragana_to_katakana, is_hiragana_char, is_single_mora_hiragana, single_mora_candidates,
-    to_fullwidth_ascii, to_halfwidth_katakana,
+    hiragana_to_katakana, is_hiragana_char, is_katakana_char, is_single_mora_hiragana,
+    single_mora_candidates, to_fullwidth_ascii, to_halfwidth_katakana,
 };
+use crate::kanaformer::Kanaformer;
 use crate::learned::{
     advance_context, is_topic_word, takes_collocation, LearnedCosts, NO_TOPIC, TRIGGER_WINDOW,
     UNKNOWN_TOPIC,
@@ -78,6 +79,15 @@ const LATTICE_ENTRIES_PER_READING: usize = 12;
 /// exactly like a cheaper one.
 const BEAM_WIDTH: usize = 10;
 
+const MODEL_CHOICES: usize = 8;
+/// What a nat of Kanaformer's surprise adds to a sentence's cost.
+const MODEL_NAT: f32 = 400.0;
+/// The lattice's cost is weighted `LATTICE_SHARE + SHORT_READING_SHARE / kana` next to the
+/// model's, since short readings give the model little to go on (yajirushi → →). Chosen on
+/// the practice sets and the anchors.
+const LATTICE_SHARE: f32 = 1.0;
+const SHORT_READING_SHARE: f32 = 10.0;
+
 /// Cost of each content word in a reading, so one real word beats a split into
 /// two cheap ones (教育, not 今日+行く; 見直す, not 皆+押す).
 const CONTENT_WORD_COST: i32 = 90;
@@ -86,12 +96,24 @@ const CONTENT_WORD_COST: i32 = 90;
 /// read naturally as 歯が, 字を, but bare they split words: 背負い is not 初+胃.
 const ONE_KANA_NOUN_ALONE: i32 = 150;
 
+/// More for one that starts the reading: there a bare one-kana noun is usually a
+/// particle or ending that continues committed text (歯+世界一周 is は世界一周, 手+くれた
+/// is てくれた).
+const ONE_KANA_NOUN_AT_START: i32 = 450;
+
 fn is_one_kana_noun(t: &TokenSpan) -> bool {
     t.pos == Pos::Noun && t.surface != t.reading && is_single_mora_hiragana(&t.reading)
 }
 
 fn is_one_kana_noun_entry(e: &LexEntry) -> bool {
     e.pos == Pos::Noun && e.surface != e.reading && is_single_mora_hiragana(&e.reading)
+}
+
+fn is_one_kana_numeral(e: &LexEntry) -> bool {
+    let mut chars = e.surface.chars();
+    chars.next().is_some_and(|c| NUMBER_CHARS.contains(c))
+        && chars.next().is_none()
+        && is_single_mora_hiragana(&e.reading)
 }
 
 /// Extra cost for a number typed in kana that starts with a bare numeral (九 in 九円).
@@ -303,7 +325,7 @@ impl Converter {
     pub fn isolated() -> Self {
         Self {
             history: HistoryStore::in_memory(),
-            reranker: SentenceReranker::rules_only(),
+            reranker: SentenceReranker::in_process(),
         }
     }
 
@@ -332,6 +354,17 @@ impl Converter {
     }
 
     pub fn convert_hiragana(&self, hira: &str, raw_romaji: Option<&str>) -> ConversionResult {
+        self.convert_after("", hira, raw_romaji)
+    }
+
+    /// Converts `hira` typed after `context`, the text before the cursor, which only
+    /// Kanaformer reads (its last [`crate::kanaformer::MAX_CONTEXT`] characters).
+    pub fn convert_after(
+        &self,
+        context: &str,
+        hira: &str,
+        raw_romaji: Option<&str>,
+    ) -> ConversionResult {
         if hira.is_empty() {
             return ConversionResult {
                 input_reading: String::new(),
@@ -408,7 +441,19 @@ impl Converter {
         }
 
         all_beams.sort_by_key(|(c, _, _)| *c);
-        self.apply_external_scores(&mut all_beams);
+        let consulted = Kanaformer::global().is_some_and(|model| {
+            self.consult(
+                model,
+                &hist,
+                &typed_terms,
+                context,
+                &variants,
+                &mut all_beams,
+            )
+        });
+        if !consulted {
+            self.rescore(&hist, &typed_terms, &mut all_beams);
+        }
 
         if all_beams.is_empty() {
             let kata = hiragana_to_katakana(hira);
@@ -510,29 +555,106 @@ impl Converter {
         }
     }
 
-    /// Lets the optional external scorer reorder the best few sentences.
-    fn apply_external_scores(&self, beams: &mut [(i32, String, Vec<TokenSpan>)]) {
-        let mut changed = false;
+    /// Lets Kanaformer choose: its own sentence, spelled with JIME's words, and the
+    /// lattice's best few are ranked by how likely it finds each. Sentences it didn't look
+    /// at stay behind those it did. `false` when the reading is too long for it.
+    #[allow(clippy::too_many_arguments)]
+    fn consult(
+        &self,
+        model: &Kanaformer,
+        hist: &UserHistory,
+        typed_terms: &HashSet<&str>,
+        context: &str,
+        variants: &[(String, i32)],
+        beams: &mut Vec<(i32, String, Vec<TokenSpan>)>,
+    ) -> bool {
+        // The reading the lattice settled on: typed romaji repaired (minna, koohii).
+        let Some((best, settled, first)) = beams.first().map(|(c, r, t)| (*c, r.clone(), t)) else {
+            return false;
+        };
+        let Some(reading) = model.read(context, &kana_as_typed(first)) else {
+            return false;
+        };
+        let mut top = open_choices(hist, typed_terms, beams, MODEL_CHOICES);
+        let texts: Vec<&str> = top.iter().map(String::as_str).collect();
+        let choice = model.choose(&reading, &texts);
+        let (own, mut surprise) = (choice.own, choice.surprise);
+        if !own.is_empty() && !top.contains(&own) {
+            let search = Search {
+                target: Some(&own),
+                ..Search::normal()
+            };
+            let found: Option<(i32, String, Vec<TokenSpan>)> = variants
+                .iter()
+                .flat_map(|(v, penalty)| {
+                    self.search_lattice(hist, v, *penalty, typed_terms, &search)
+                        .into_iter()
+                        .map(move |(c, tokens)| (c, v.clone(), tokens))
+                })
+                .min_by_key(|(c, _, _)| *c);
+            beams.push(
+                found.unwrap_or_else(|| (best, settled.clone(), loose_tokens(&own, &settled))),
+            );
+            if open_choices(hist, typed_terms, beams, beams.len()).contains(&own) {
+                top.push(own);
+                surprise.push(choice.own_surprise);
+            }
+        }
+        if top.len() < 2 {
+            return true;
+        }
+        let least = surprise.iter().copied().fold(f32::INFINITY, f32::min);
+        let share = LATTICE_SHARE + SHORT_READING_SHARE / settled.chars().count() as f32;
+        let (mut scored, rest): (Vec<_>, Vec<_>) = std::mem::take(beams)
+            .into_iter()
+            .partition(|(_, _, tokens)| top.contains(&spelling(tokens)));
+        for (cost, _, tokens) in &mut scored {
+            let i = top.iter().position(|s| *s == spelling(tokens)).unwrap_or(0);
+            *cost =
+                ((*cost - best) as f32 * share + (surprise[i] - least) * MODEL_NAT).round() as i32;
+        }
+        scored.sort_by_key(|(c, _, _)| *c);
         let mut seen = HashSet::new();
-        for (cost, _, tokens) in beams.iter_mut() {
-            if seen.len() >= crate::rerank::EXTERNAL_SCORER_TOP_N {
-                break;
-            }
-            let sentence: String = tokens.iter().map(|t| t.surface.as_str()).collect();
-            if !seen.insert(sentence.clone()) {
-                continue;
-            }
-            match self.reranker.external_score(&sentence) {
-                Some(ext) => {
-                    *cost += ext;
-                    changed = true;
-                }
-                None => break,
-            }
+        scored.retain(|(_, _, tokens)| seen.insert(spelling(tokens)));
+        scored.extend(rest);
+        *beams = scored;
+        true
+    }
+
+    /// When Kanaformer didn't choose (no model, or a reading too long for it), lets the
+    /// optional external scorer reorder the best few sentences. Sentences it didn't look
+    /// at stay behind those it did.
+    fn rescore(
+        &self,
+        hist: &UserHistory,
+        typed_terms: &HashSet<&str>,
+        beams: &mut Vec<(i32, String, Vec<TokenSpan>)>,
+    ) {
+        let top = open_choices(
+            hist,
+            typed_terms,
+            beams,
+            crate::rerank::EXTERNAL_SCORER_TOP_N,
+        );
+        if top.len() < 2 {
+            return;
         }
-        if changed {
-            beams.sort_by_key(|(c, _, _)| *c);
+        let Some(extra) = self.reranker.costs(&top) else {
+            return;
+        };
+        let (mut scored, rest): (Vec<_>, Vec<_>) = std::mem::take(beams)
+            .into_iter()
+            .partition(|(_, _, tokens)| top.contains(&spelling(tokens)));
+        for (cost, _, tokens) in &mut scored {
+            let sentence = spelling(tokens);
+            *cost += top
+                .iter()
+                .position(|s| *s == sentence)
+                .map_or(0, |i| extra[i]);
         }
+        scored.sort_by_key(|(c, _, _)| *c);
+        scored.extend(rest);
+        *beams = scored;
     }
 
     /// The best whole-sentence paths for `hira` with their total cost, cheapest
@@ -968,6 +1090,9 @@ impl Converter {
                         && !matches!(entry.pos, Pos::ParticleCase | Pos::ParticleBind)
                     {
                         step_cost += ONE_KANA_NOUN_ALONE;
+                        if before_prev.is_none() {
+                            step_cost += ONE_KANA_NOUN_AT_START;
+                        }
                     }
                     // The pieces of a number (二+十+五+秒) count as one word. 何, 数 and 幾
                     // don't start one: 数字 is not 数+時.
@@ -976,6 +1101,18 @@ impl Converter {
                             c.is_ascii_digit()
                                 || (NUMBER_CHARS.contains(c) && !"何数幾".contains(c))
                         });
+                    // Likewise a bare numeral read as one kana (二 for に, 七 for な) that
+                    // starts the reading and is not followed by more of a number.
+                    if before_prev.is_none()
+                        && prev.is_some_and(|p| is_one_kana_numeral(p.entry))
+                        && !number_part
+                        && !matches!(
+                            entry.pos,
+                            Pos::Counter | Pos::Suffix | Pos::ParticleCase | Pos::ParticleBind
+                        )
+                    {
+                        step_cost += ONE_KANA_NOUN_AT_START;
+                    }
                     if content_word && !number_part {
                         step_cost += CONTENT_WORD_COST;
                     }
@@ -1339,6 +1476,177 @@ impl Converter {
             selected: 0,
         }
     }
+}
+
+/// Words for a text JIME's dictionary can't spell, by lining it up with its kana: each
+/// run of other characters (漢字) takes the kana between the kana around it, and a word is
+/// such a run with the kana after it (寒い, 日は). One word for all of it when they don't
+/// line up.
+fn loose_tokens(text: &str, hira: &str) -> Vec<TokenSpan> {
+    let word = |reading: &str, surface: &str| TokenSpan {
+        reading: reading.to_string(),
+        surface: surface.to_string(),
+        lemma: surface.to_string(),
+        pos: Pos::Noun,
+        band: 0,
+        step_cost: 0,
+    };
+    let text: Vec<char> = text.chars().collect();
+    let kana: Vec<char> = hira.chars().collect();
+    let same = |c: char, k: char| {
+        c == k || crate::kana::katakana_to_hiragana(&c.to_string()).starts_with(k)
+    };
+    let is_kana = |c: char| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー') || kana.contains(&c);
+    // from[i][j]: the earlier (i, j) that text[..i] lined up with kana[..j] came from.
+    let (n, m) = (text.len(), kana.len());
+    let mut from = vec![vec![None; m + 1]; n + 1];
+    from[0][0] = Some((0, 0));
+    for i in 0..n {
+        for j in 0..=m {
+            if from[i][j].is_none() {
+                continue;
+            }
+            if is_kana(text[i]) {
+                if j < m && same(text[i], kana[j]) && from[i + 1][j + 1].is_none() {
+                    from[i + 1][j + 1] = Some((i, j));
+                }
+                continue;
+            }
+            let mut end = i;
+            while end < n && !is_kana(text[end]) {
+                end += 1;
+            }
+            for step in from[end].iter_mut().take(m + 1).skip(j + 1) {
+                if step.is_none() {
+                    *step = Some((i, j));
+                }
+            }
+        }
+    }
+    if from[n][m].is_none() {
+        return vec![word(hira, &text.iter().collect::<String>())];
+    }
+    let mut cuts = vec![(n, m)];
+    while let Some(&(i, j)) = cuts.last() {
+        if i == 0 {
+            break;
+        }
+        cuts.push(from[i][j].expect("lined up"));
+    }
+    cuts.reverse();
+    let mut words: Vec<(String, String)> = Vec::new();
+    for pair in cuts.windows(2) {
+        let ((i, j), (i2, j2)) = (pair[0], pair[1]);
+        let surface: String = text[i..i2].iter().collect();
+        let reading: String = kana[j..j2].iter().collect();
+        let starts_word = !is_kana(text[i]) || words.is_empty();
+        match words.last_mut() {
+            Some((r, s)) if !starts_word => {
+                r.push_str(&reading);
+                s.push_str(&surface);
+            }
+            _ => words.push((reading, surface)),
+        }
+    }
+    words.iter().map(|(r, s)| word(r, s)).collect()
+}
+
+fn spelling(tokens: &[TokenSpan]) -> String {
+    tokens.iter().map(|t| t.surface.as_str()).collect()
+}
+
+/// Whether something a scorer can't see decided this word: the keys typed (`cargo` is
+/// Cargo, `kaago` is カーゴ), or the user, who picked it and nothing else for its
+/// reading (拓海 for たくみ).
+fn is_settled(hist: &UserHistory, typed_terms: &HashSet<&str>, token: &TokenSpan) -> bool {
+    let typed = typed_terms.contains(token.reading.as_str())
+        && tech_term_surface(&token.reading) == Some(token.surface.as_str());
+    let picked = hist
+        .learned_surfaces(&token.reading)
+        .is_some_and(|picks| picks.len() == 1 && picks.contains_key(&token.surface));
+    typed || picked || is_spoken_name(token)
+}
+
+/// A symbol JIME's dictionary gives for its spoken name (→ for やじるし, ♪ for おんぷ,
+/// （笑） for かっこわら), or a letter read by its name (Z世代, Tシャツ): JIME's own
+/// convention, which the model never saw. A whole word in letters (Cargo for かーご) stays
+/// open: typed in kana, it may well be meant in katakana.
+fn is_spoken_name(token: &TokenSpan) -> bool {
+    let kana = |c: char| is_hiragana_char(c) || is_katakana_char(c) || c == 'ー';
+    if token.reading.is_empty() || !token.reading.chars().all(kana) {
+        return false;
+    }
+    let surface: Vec<char> = token.surface.chars().collect();
+    let letter = |i: usize| {
+        surface
+            .get(i)
+            .is_some_and(|&c| c.is_alphabetic() && !kana(c) && !is_kanji(c))
+    };
+    (0..surface.len()).any(|i| {
+        let c = surface[i];
+        if letter(i) {
+            !(i > 0 && letter(i - 1)) && !letter(i + 1)
+        } else {
+            !(kana(c) || is_kanji(c) || c.is_numeric() || c == '・')
+        }
+    })
+}
+
+fn is_kanji(c: char) -> bool {
+    matches!(c, '々' | '〆' | 'ヶ' | 'ヵ')
+        || ('\u{3400}'..='\u{4dbf}').contains(&c)
+        || ('\u{4e00}'..='\u{9fff}').contains(&c)
+        || ('\u{f900}'..='\u{faff}').contains(&c)
+        || ('\u{20000}'..='\u{3134f}').contains(&c)
+}
+
+/// The kana the model reads: what was typed, except where the lattice spelled a word in
+/// hiragana, which is how it would have been typed in kana (こんにちは for こんにちわ,
+/// には for にわ).
+fn kana_as_typed(tokens: &[TokenSpan]) -> String {
+    tokens
+        .iter()
+        .map(|t| {
+            if !t.surface.is_empty() && t.surface.chars().all(is_hiragana_char) {
+                t.surface.as_str()
+            } else {
+                t.reading.as_str()
+            }
+        })
+        .collect()
+}
+
+/// The best `count` different sentences a scorer may choose from: those that keep every
+/// settled word of the first one.
+fn open_choices(
+    hist: &UserHistory,
+    typed_terms: &HashSet<&str>,
+    beams: &[(i32, String, Vec<TokenSpan>)],
+    count: usize,
+) -> Vec<String> {
+    let Some((_, _, first)) = beams.first() else {
+        return Vec::new();
+    };
+    let settled: Vec<&TokenSpan> = first
+        .iter()
+        .filter(|t| is_settled(hist, typed_terms, t))
+        .collect();
+    let mut open = Vec::new();
+    for (_, _, tokens) in beams {
+        let keeps = |s: &&TokenSpan| {
+            tokens
+                .iter()
+                .any(|t| t.surface == s.surface && t.reading == s.reading)
+        };
+        let sentence = spelling(tokens);
+        if settled.iter().all(keeps) && !open.contains(&sentence) {
+            open.push(sentence);
+            if open.len() == count {
+                break;
+            }
+        }
+    }
+    open
 }
 
 /// Puts the user's pick for a segment's reading first, whatever the costs say
@@ -1822,5 +2130,97 @@ fn today_date_strings() -> Vec<String> {
             format!("{:04}/{:02}/{:02}", year, month, day),
             format!("{:04}-{:02}-{:02}", year, month, day),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Beam = (i32, String, Vec<TokenSpan>);
+
+    fn beam(words: &[(&str, &str)]) -> Beam {
+        let tokens = words.iter().map(|(reading, surface)| TokenSpan {
+            reading: reading.to_string(),
+            surface: surface.to_string(),
+            lemma: surface.to_string(),
+            pos: Pos::Noun,
+            band: 0,
+            step_cost: 0,
+        });
+        (0, String::new(), tokens.collect())
+    }
+
+    #[test]
+    fn a_reading_may_start_with_a_particle_or_ending() {
+        let conv = Converter::isolated();
+        let top = |kana: &str| conv.convert_hiragana(kana, None).surface();
+        assert_eq!(top("にいってきます"), "に行ってきます");
+        assert_eq!(top("をたべたい"), "を食べたい");
+        assert_eq!(top("のほうがいいとおもう"), "のほうがいいと思う");
+        assert_eq!(top("ていた"), "ていた");
+        // A word that starts like a particle still wins on its own.
+        assert_eq!(top("にほんにいく"), "日本に行く");
+        assert_eq!(top("はしをわたる"), "橋を渡る");
+        assert_eq!(top("はなしがある"), "話がある");
+        assert_eq!(top("とけいをかう"), "時計を買う");
+    }
+
+    #[test]
+    fn scorers_may_not_undo_what_was_typed_or_picked() {
+        let choices = |picks: &[&str], typed: &[&str], beams: &[Beam]| {
+            let mut hist = UserHistory::default();
+            for surface in picks {
+                hist.record_selection("たくみ", surface);
+            }
+            open_choices(&hist, &typed.iter().copied().collect(), beams, 5)
+        };
+        let cargo = [beam(&[("かーご", "Cargo")]), beam(&[("かーご", "カーゴ")])];
+        assert_eq!(choices(&[], &["かーご"], &cargo), ["Cargo"]);
+        assert_eq!(choices(&[], &[], &cargo), ["Cargo", "カーゴ"]);
+
+        let names = [
+            beam(&[("たくみ", "拓海"), ("が", "が")]),
+            beam(&[("たくみ", "巧み"), ("が", "が")]),
+            beam(&[("たくみ", "拓海"), ("が", "画")]),
+        ];
+        assert_eq!(choices(&[], &[], &names).len(), 3);
+        assert_eq!(choices(&["拓海"], &[], &names), ["拓海が", "拓海画"]);
+        // Two picks for one reading: the words around it decide again.
+        assert_eq!(choices(&["拓海", "巧み"], &[], &names).len(), 3);
+        assert!(choices(&[], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn symbols_typed_by_name_are_settled() {
+        let token = |reading: &str, surface: &str| beam(&[(reading, surface)]).2.remove(0);
+        for (reading, surface) in [
+            ("やじるし", "→"),
+            ("おんぷ", "♪"),
+            ("かっこわら", "（笑）"),
+            ("ぜっとせだい", "Z世代"),
+            ("てぃーしゃつ", "Tシャツ"),
+        ] {
+            assert!(is_spoken_name(&token(reading, surface)), "{surface}");
+        }
+        for (reading, surface) in [
+            ("かーご", "Cargo"),
+            ("かーご", "カーゴ"),
+            ("ふたり", "2人"),
+            ("こんにちは", "こんにちは"),
+            ("にわ", "庭"),
+        ] {
+            assert!(!is_spoken_name(&token(reading, surface)), "{surface}");
+        }
+    }
+
+    #[test]
+    fn the_model_reads_particles_as_the_lattice_spelled_them() {
+        let (_, _, tokens) = beam(&[
+            ("にわ", "庭"),
+            ("にわ", "には"),
+            ("こんにちわ", "こんにちは"),
+        ]);
+        assert_eq!(kana_as_typed(&tokens), "にわにはこんにちは");
     }
 }

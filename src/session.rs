@@ -65,7 +65,13 @@ pub struct InputSession {
     /// Segments of `conversion` the user resized or forced to a kana or romaji form.
     /// The history learns from these and from picks other than the first candidate.
     shaped: Vec<usize>,
+    /// The text before the cursor, at most [`MAX_CONTEXT`] characters: what the app
+    /// reports, or else what was committed since the field was last reset. Kept in
+    /// memory only; Kanaformer reads it when converting.
+    context: String,
 }
+
+pub const MAX_CONTEXT: usize = crate::kanaformer::MAX_CONTEXT;
 
 impl Default for InputSession {
     fn default() -> Self {
@@ -81,6 +87,7 @@ impl InputSession {
             raw_romaji: String::new(),
             conversion: None,
             shaped: Vec::new(),
+            context: String::new(),
         }
     }
 
@@ -103,12 +110,46 @@ impl InputSession {
         self.shaped.clear();
     }
 
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    pub fn set_context(&mut self, text: &str) {
+        self.context.clear();
+        self.push_context(text);
+    }
+
+    pub fn push_context(&mut self, text: &str) {
+        self.context.push_str(text);
+        let extra = self.context.chars().count().saturating_sub(MAX_CONTEXT);
+        if extra > 0 {
+            let cut = self.context.char_indices().nth(extra).map_or(0, |(i, _)| i);
+            self.context.drain(..cut);
+        }
+    }
+
+    pub fn context_backspace(&mut self) {
+        self.context.pop();
+    }
+
+    pub fn forget_context(&mut self) {
+        self.context.clear();
+    }
+
     pub fn current_hiragana(&self, flush_n: bool) -> String {
         let out = compose_romaji(&self.raw_romaji, flush_n);
         format!("{}{}", out.converted, out.pending)
     }
 
     pub fn handle_key(&mut self, cmd: KeyCommand) -> SessionResponse {
+        let resp = self.dispatch(cmd);
+        if let Some(text) = &resp.committed {
+            self.push_context(text);
+        }
+        resp
+    }
+
+    fn dispatch(&mut self, cmd: KeyCommand) -> SessionResponse {
         match cmd {
             KeyCommand::Char(ch) => self.on_char(ch),
             KeyCommand::Space | KeyCommand::Tab | KeyCommand::Down => self.on_next_candidate(),
@@ -152,9 +193,9 @@ impl InputSession {
             SessionState::Idle => self.snapshot(false),
             SessionState::Composing => {
                 let hira = self.current_hiragana(true);
-                let conv = self
-                    .converter
-                    .convert_hiragana(&hira, Some(&self.raw_romaji));
+                let conv =
+                    self.converter
+                        .convert_after(&self.context, &hira, Some(&self.raw_romaji));
                 self.conversion = Some(conv);
                 self.shaped.clear();
                 self.state = SessionState::Converting;

@@ -2,3 +2,7 @@
 *.so
 *.o
 __pycache__/
+
+# Kanaformer, the conversion model: a release file (make model), not part of the repository.
+/data/kanaformer.bin
+/data/kanaformer.bin.part

@@ -285,6 +285,7 @@ pub fn train(
                 .map(|&i| EvalCase {
                     input: examples[i].input.clone(),
                     expected: examples[i].expected.clone(),
+                    context: examples[i].context.clone(),
                 })
                 .collect();
             for outcome in judge_all(&cases, &current, opts.threads, &opts.kinds, opts.margin) {

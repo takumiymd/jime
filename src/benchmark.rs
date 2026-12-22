@@ -210,21 +210,45 @@ pub const SINGLE_MORA_ROMAJI: &[(&str, &str, usize)] = &[
     ("nn", "ん", 1),
 ];
 
-/// One line of an evaluation file: the kana (or romaji) typed, and the expected text.
 pub struct EvalCase {
     pub input: String,
     pub expected: String,
+    pub context: String,
 }
 
-/// Parses `input<TAB>expected` lines. Blank lines and lines starting with `#` are skipped.
+impl EvalCase {
+    pub fn convert(&self, converter: &Converter) -> crate::converter::ConversionResult {
+        let (hira, raw) = self.kana();
+        converter.convert_after(&self.context, &hira, raw)
+    }
+
+    /// The input as hiragana, and as romaji when it was typed that way.
+    pub fn kana(&self) -> (String, Option<&str>) {
+        if self.input.is_ascii() {
+            (
+                crate::romaji::romaji_to_hiragana(&self.input),
+                Some(self.input.as_str()),
+            )
+        } else {
+            (crate::kana::katakana_to_hiragana(&self.input), None)
+        }
+    }
+}
+
+/// Parses `input<TAB>expected[<TAB>context]` lines, where `\n` in the context is a new
+/// line. Blank lines and lines starting with `#` are skipped.
 pub fn parse_eval_cases(text: &str) -> Vec<EvalCase> {
     text.lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .filter_map(|l| {
-            let (input, expected) = l.split_once('\t')?;
+            let mut cols = l.split('\t');
+            let input = cols.next()?.trim().to_string();
+            let expected = cols.next()?.trim().to_string();
+            let context = cols.next().unwrap_or("").replace("\\n", "\n");
             Some(EvalCase {
-                input: input.trim().to_string(),
-                expected: expected.trim().to_string(),
+                input,
+                expected,
+                context,
             })
         })
         .collect()
@@ -264,11 +288,7 @@ pub fn run_eval(cases: &[EvalCase]) -> EvalSummary {
     let (mut exact, mut total_chars, mut total_distance, mut total_us) = (0, 0, 0, 0u128);
     for case in cases {
         let start = Instant::now();
-        let res = if case.input.is_ascii() {
-            converter.convert_romaji(&case.input)
-        } else {
-            converter.convert_hiragana(&crate::kana::katakana_to_hiragana(&case.input), None)
-        };
+        let res = case.convert(&converter);
         total_us += start.elapsed().as_micros();
         let actual = res.surface();
         let distance = edit_distance(&actual, &case.expected);
@@ -291,6 +311,29 @@ pub fn run_eval(cases: &[EvalCase]) -> EvalSummary {
         total_distance,
         total_us,
     }
+}
+
+/// The `count` best sentences for each case with their costs, as the lattice ranks
+/// them, for `jime eval --nbest`: input, expected, then `cost:sentence` for each, before
+/// Kanaformer has a say.
+pub fn nbest(cases: &[EvalCase], count: usize) -> Vec<String> {
+    let converter = Converter::isolated();
+    cases
+        .iter()
+        .map(|case| {
+            let (hira, raw) = case.kana();
+            let mut seen = Vec::new();
+            let mut line = format!("{}\t{}", case.input, case.expected);
+            for (cost, tokens) in converter.explain(&hira, raw) {
+                let sentence: String = tokens.iter().map(|t| t.surface.as_str()).collect();
+                if seen.len() < count && !seen.contains(&sentence) {
+                    line.push_str(&format!("\t{}:{}", cost, sentence));
+                    seen.push(sentence);
+                }
+            }
+            line
+        })
+        .collect()
 }
 
 /// Why a case converted wrong, for `jime eval --diagnose`.

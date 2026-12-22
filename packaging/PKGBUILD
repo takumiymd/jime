@@ -1,5 +1,5 @@
 pkgname=jime
-pkgver=0.2.0
+pkgver=0.9.0
 pkgrel=1
 pkgdesc="JIME: Contextual Japanese Input Method Engine and kana-kanji converter for Linux"
 arch=('x86_64' 'aarch64')
@@ -7,8 +7,11 @@ url="https://github.com/takumiymd/jime"
 license=('MIT' 'BSD-3-Clause' 'NAIST-2003' 'CC-BY-2.0')
 depends=('fcitx5' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'gcc' 'pkgconf')
-source=()
-sha256sums=()
+# The model comes from the release that last changed it, which can be older than pkgver.
+_model=v0.9.0
+source=("kanaformer-${_model}.bin::https://github.com/takumiymd/jime/releases/download/${_model}/kanaformer.bin")
+sha256sums=('dd2f76e8fbaf1e58cb7a594da986e3b1e6258e0b6e36fe5a241c779031fc10ca')
+noextract=("kanaformer-${_model}.bin")
 
 build() {
     cd "$startdir/.."
@@ -23,4 +26,5 @@ check() {
 package() {
     cd "$startdir/.."
     make DESTDIR="$pkgdir" PREFIX=/usr install
+    install -Dm644 "$srcdir/kanaformer-${_model}.bin" "$pkgdir/usr/share/jime/kanaformer.bin"
 }

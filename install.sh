@@ -12,6 +12,7 @@ case "$MODE" in
         ;;
 esac
 
+make model || echo "warning: could not download the Kanaformer model; installing without it" >&2
 make all
 
 if [ "$MODE" = "--system" ]; then

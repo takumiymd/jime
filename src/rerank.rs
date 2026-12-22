@@ -2,9 +2,9 @@
 //!
 //! Complete sentence candidates from the lattice are rescored with hand-written
 //! rules that look across clauses (duplicate nouns, subsidiary-verb spelling,
-//! weather and bridge homophones). The best few candidates can also be scored by
-//! an external process you run yourself, such as a local language model; see
-//! [`SentenceReranker::external_score`]. No scorer ships with JIME.
+//! weather and bridge homophones). When Kanaformer isn't installed, the best few
+//! candidates can also be scored by an external process you run yourself, such as a local
+//! language model; see [`SentenceReranker::external_score`]. No scorer ships with JIME.
 
 use crate::grammar::Pos;
 use std::env;
@@ -47,7 +47,7 @@ impl SentenceReranker {
         Self { socket_path }
     }
 
-    pub fn rules_only() -> Self {
+    pub fn in_process() -> Self {
         Self { socket_path: None }
     }
 
@@ -133,6 +133,13 @@ impl SentenceReranker {
         }
 
         score
+    }
+
+    /// What to add to the cost of each sentence, from the external scorer if one is set
+    /// up and answers for every sentence.
+    pub fn costs(&self, sentences: &[String]) -> Option<Vec<i32>> {
+        self.socket_path.as_ref()?;
+        sentences.iter().map(|s| self.external_score(s)).collect()
     }
 
     /// Score from the external scorer, if one is configured and answers in time.

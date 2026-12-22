@@ -32,11 +32,19 @@ words already known is left to the lattice, and people's and company names are
 left out. Mozc files many ordinary loanwords under proper nouns (カルパッチョ,
 グラビティ); those are capped by --max-cost-proper.
 
+With --missing FILE, only words JIME needed and didn't have are added. FILE is what
+`jime train FILE --list-unreachable` writes: sentences JIME can't spell, with ｜ where
+its words stop. A word is taken when it covers that spot and its reading is in the
+sentence's reading. MeCab cuts compounds into short units (最高+峰, 貴+婦人), so
+--attested never sees these whole. Run it again after merging: fixing one gap in a
+sentence can uncover the next.
+
 Usage:
     python3 tools/import_mozc.py MOZC_DICT_DIR [--max-cost 6500] [--plain] [--merge]
     python3 tools/import_mozc.py MOZC_DICT_DIR --attested train.tsv [--min-count 2] [--merge]
     python3 tools/import_mozc.py MOZC_DICT_DIR --katakana [--max-cost 7000] \
         [--max-cost-proper 6200] [--merge]
+    python3 tools/import_mozc.py MOZC_DICT_DIR --missing unreachable.tsv [--merge]
 
 MOZC_DICT_DIR must hold dictionary00.txt..dictionary09.txt and id.def.
 """
@@ -88,6 +96,7 @@ def code_for(pos: str, reading: str, surface: str):
 OLD_KANJI = set("學國體會惡縣與懿")
 ALL_KANJI = re.compile(r"^[\u4e00-\u9fff々]{2,}$")
 ALL_KATAKANA = re.compile(r"^[\u30a1-\u30faー]{3,}$")
+ALL_KATAKANA_ANY = re.compile(r"^[\u30a1-\u30faー]+$")
 KANJI_THEN_KANA = re.compile(r"^[\u4e00-\u9fff々]+[\u3041-\u3096]{1,3}$")
 
 
@@ -148,6 +157,39 @@ def attested_words(corpus, min_count):
     return {k for k, n in counts.items() if n >= min_count}
 
 
+def missing_words(path, best, min_count_proper=2):
+    """(reading, spelling) of the Mozc words that cover a spot where spelling stopped.
+
+    Names are taken only when at least `min_count_proper` sentences need them.
+    """
+    readings = collections.defaultdict(list)
+    for (r, s), (_, code) in best.items():
+        # Two-kana katakana is mostly a style (イタ, カキ), and a noun with の inside is
+        # a phrase (他の車), which the lattice builds from its words.
+        style = len(r) < 3 and ALL_KATAKANA_ANY.match(s) and code != "P"
+        phrase = "の" in s[1:-1] and code != "P"
+        if len(s) >= 2 and len(r) >= 2 and not style and not phrase:
+            readings[s].append((r, code))
+    counts, codes = collections.Counter(), {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if len(p) < 3 or "｜" not in p[2]:
+                continue
+            reading, text, at = p[0], p[1], p[2].index("｜")
+            # The longest word over the spot: 自動詞, not 動詞.
+            spans = [(i, j) for i in range(max(0, at - 7), at + 1)
+                     for j in range(max(at + 1, i + 2), min(len(text), i + 8) + 1)]
+            for i, j in sorted(spans, key=lambda ij: ij[0] - ij[1]):
+                found = [(r, c) for r, c in readings.get(text[i:j], ()) if r in reading]
+                if found:
+                    for r, c in found:
+                        counts[(r, text[i:j])] += 1
+                        codes[(r, text[i:j])] = c
+                    break
+    return {k for k, n in counts.items() if codes[k] != "P" or n >= min_count_proper}
+
+
 def kata_to_hira(s: str) -> str:
     return "".join(chr(ord(c) - 0x60) if "\u30a1" <= c <= "\u30f6" else c for c in s)
 
@@ -178,6 +220,7 @@ def main() -> int:
     ap.add_argument("--min-count", type=int, default=2)
     ap.add_argument("--katakana", action="store_true",
                     help="from the cost band, take only katakana loanwords (4+ kana)")
+    ap.add_argument("--missing", help="only add words that sentences in this file stopped at")
     args = ap.parse_args()
     attested = attested_words(args.attested, args.min_count) if args.attested else None
 
@@ -212,6 +255,9 @@ def main() -> int:
                         names.add(key)
                     else:
                         names.discard(key)
+
+    if args.missing:
+        attested = missing_words(args.missing, best)
 
     # Fit JIME cost = k * mozc + b per code over shared entries in the upper range.
     pts = collections.defaultdict(list)

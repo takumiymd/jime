@@ -15,7 +15,6 @@ pub struct LexEntry {
     pub band: u8,
 }
 
-/// About how many readings the dictionary ends up with, to size its table once.
 const READINGS_HINT: usize = 300_000;
 
 pub const COST_BANDS: usize = 64;

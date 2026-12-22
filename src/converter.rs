@@ -120,7 +120,6 @@ fn is_one_kana_numeral(e: &LexEntry) -> bool {
 /// Numerals are cheap so long numbers stay whole, but alone they would beat words.
 const NUMBER_START_COST: i32 = 80;
 
-/// True for a counted word that starts with a numeral: 九, 五回, 3人.
 fn starts_with_numeral(surface: &str) -> bool {
     surface.chars().next().is_some_and(|c| {
         c.is_ascii_digit() || "０１２３４５６７８９一二三四五六七八九十百千".contains(c)
@@ -144,10 +143,8 @@ fn is_content_word(pos: Pos) -> bool {
     )
 }
 
-/// Small vowels, which make a foreign sound or stretch the kana before them.
 const SMALL_VOWELS: [char; 5] = ['ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ'];
 
-/// Kana that never start a word: small kana and the long-vowel mark.
 const SPAN_NEVER_STARTS: [char; 10] = ['ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'ゃ', 'ゅ', 'ょ', 'ゎ', 'ー'];
 
 /// Cost of a kana span kept whole around a small vowel. Each extra kana costs more
@@ -288,7 +285,6 @@ fn path_tokens(nodes: &[PathNode], mut node: u32) -> Vec<TokenSpan> {
 struct BeamState<'e> {
     cost: i32,
     surface_len: usize,
-    /// Ids of the last word, noun and particle in the learned tables.
     surface_id: Option<u32>,
     noun_id: Option<u32>,
     particle_id: Option<u32>,
@@ -1030,7 +1026,6 @@ impl Converter {
                 // takes its place among the earlier content words.
                 let topic_id = (triggers && is_topic_word(entry.pos))
                     .then(|| learned.id(&entry.lemma).unwrap_or(UNKNOWN_TOPIC));
-                // What this word costs whatever comes before it.
                 let edge_cost = entry.cost + hist.selection_bonus(&entry.reading, &entry.surface);
                 // A number typed in kana (九+円, 五回, 2つ, 十五) pays once where it
                 // starts, so a word with the same reading wins: 救援, 誤解, 前菜.

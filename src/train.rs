@@ -133,7 +133,6 @@ fn judge(
     let Some((best_cost, pred)) = paths.first() else {
         return Outcome::Unreachable;
     };
-    // The right path, and the wrong one it has to beat.
     let was_right = spelling(pred) == case.expected;
     let (gold, rival) = if was_right {
         let rival = paths
@@ -217,7 +216,6 @@ struct Weight {
     value: i64,
     /// Sum of (step number × change), for the running average.
     weighted_changes: i64,
-    /// Examples that changed it.
     support: u32,
 }
 

@@ -40,7 +40,6 @@ pub fn disable_builtin() {
     BUILTIN_DISABLED.store(true, Ordering::SeqCst);
 }
 
-/// One learned correction's key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Feature {
     Word(String, String, Pos),
@@ -329,7 +328,6 @@ impl LearnedCosts {
         self.pos_pos[prev as usize * POS_COUNT + next as usize]
     }
 
-    /// Every word correction, by reading: (surface, part of speech, delta).
     pub fn words(&self) -> impl Iterator<Item = (&str, &[(String, Pos, i32)])> {
         self.words.iter().map(|(r, l)| (r.as_str(), l.as_slice()))
     }

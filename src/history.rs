@@ -57,7 +57,6 @@ pub struct HistoryStore {
 }
 
 impl HistoryStore {
-    /// The process-wide store backed by the user's history and dictionary files.
     pub fn shared() -> Arc<HistoryStore> {
         if cfg!(test) {
             return Self::in_memory();

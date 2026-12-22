@@ -1354,7 +1354,6 @@ mod tests {
         assert_eq!(Pos::from_name("VerbKatei"), Some(Pos::VerbKatei));
         assert_eq!(Pos::from_name("Nope"), None);
 
-        // Every kind survives being written and read back.
         let mut all = LearnedCosts::default();
         let features = [
             Feature::Word("かみ".into(), "紙".into(), Pos::Noun),
